@@ -1,13 +1,16 @@
 """Расчёт начислений и итогов за выбранный период."""
-from decimal import Decimal
+from datetime import date
+from decimal import Decimal, DecimalException
 from types import MappingProxyType
 
 from pydantic import ValidationError
 
 from . import repository as db
+from .cbr import cbr_today, usd_on
 from .calculators.base import Context, Result
 from .calculators.registry import resolve
-from .operations import checkpoint
+from .operations import Expired, checkpoint
+from .models import Request
 from .pricing import BillingError, ProfileError, ONE, ZERO, check_rate, money
 from .routing import reconcile_routing, route
 
@@ -90,8 +93,53 @@ def calculate(client, services, profile, traffic, req):
                 net=net, vat=vat, total=net + vat)
 
 
+def _official_rate(req, profiles, services_by_client):
+    """Только для рабочего расчёта: один курс на конечную дату периода."""
+    needs_usd = any(
+        code in profiles[client].rules and profiles[client].rules[code].currency == "USD"
+        for client, services in services_by_client.items() for code in services
+    )
+    if not needs_usd:
+        # Не записываем переданный, но не использованный курс в рабочий снимок.
+        return req.model_copy(update={"usd_rate": None}), None
+
+    if req.end > cbr_today():
+        raise BillingError("Дата официального курса USD ещё не наступила.")
+    checkpoint()
+    try:
+        quote = usd_on(req.end)
+    except Expired:
+        raise
+    except Exception:
+        raise BillingError("Не удалось получить официальный курс USD на последний день периода. Повторите запрос.") from None
+    checkpoint()
+    try:
+        requested, published = quote["requested"], quote["published"]
+        if type(requested) is not date or type(published) is not date or requested != req.end or published > requested:
+            raise ValueError("Некорректная дата котировки")
+        raw_rate = quote["rate"]
+        if type(raw_rate) not in (str, Decimal, int):
+            raise ValueError("Некорректный формат курса")
+        rate = Decimal(raw_rate)
+        if not rate.is_finite() or rate <= 0:
+            raise ValueError("Некорректный курс USD")
+        # Применяем те же ограничения точности и размера, что и у Request.
+        updated = Request.model_validate(dict(req.model_dump(), usd_rate=rate))
+    except (KeyError, TypeError, ValueError, DecimalException, ValidationError):
+        raise BillingError("ЦБ вернул некорректный курс USD на последний день периода. Повторите запрос.") from None
+
+    if req.usd_rate is not None and req.usd_rate != updated.usd_rate:
+        raise BillingError("Переданный курс USD не совпадает с официальным курсом ЦБ на последний день периода. Повторите расчёт.")
+
+    rate_text = format(updated.usd_rate, "f")
+    if "." in rate_text:
+        rate_text = rate_text.rstrip("0").rstrip(".")
+    return updated, dict(source="cbr", rate=rate_text, requested=requested, published=published)
+
+
 def run(dsn, profiles, req, *, persist=False, demo=False):
     bills = []
+    rate_info = None
     if any(code not in profiles for code in req.clients):
         raise ProfileError("Для выбранного клиента нет профиля расчёта.")
     with db.transaction(dsn, write=persist) as cur:
@@ -103,6 +151,8 @@ def run(dsn, profiles, req, *, persist=False, demo=False):
         selected = {code: catalog[code] for code in req.clients}
         checkpoint()
         services_by_client = db.load_services_batch(cur, selected, req.start, req.end)
+        if not demo:
+            req, rate_info = _official_rate(req, profiles, services_by_client)
         checkpoint()
         traffic_by_client = db.load_traffic_batch(cur, req.clients, req.start, req.end, scope=scope)
         remaining_rows = db.MAX_DETAIL_ROWS - sum(len(rows) for rows in traffic_by_client.values())
@@ -124,5 +174,8 @@ def run(dsn, profiles, req, *, persist=False, demo=False):
         if persist and any(b["excluded"] for b in bills):
             raise BillingError("Нельзя сохранить расчёт с исключёнными группами трафика без согласования. Доступен предварительный просмотр.")
         run_id = db.save(cur, req, bills) if persist else None
-    return dict(run_id=run_id, request=req.model_dump(), bills=bills, payer_diagnostics=scope.diagnostics,
-                **{k: sum(b[k] for b in bills) for k in ("net", "vat", "total")})
+    result = dict(run_id=run_id, request=req.model_dump(), bills=bills, payer_diagnostics=scope.diagnostics,
+                  **{k: sum(b[k] for b in bills) for k in ("net", "vat", "total")})
+    if not demo:
+        result["usd_rate_info"] = rate_info
+    return result
