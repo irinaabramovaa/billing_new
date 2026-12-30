@@ -1,0 +1,95 @@
+{
+  "groups_per_client": 120,
+  "memory_method": "tracemalloc peak Python allocations, excludes native/libpq and PostgreSQL memory; fresh spawned untraced worker per size, Unix ru_maxrss or Windows peak_wset (includes imports, excludes PostgreSQL); optional psutil sampling ~5 ms fallback may include hashing and miss brief spikes",
+  "timing_method": "perf_counter median of warmed untraced repeat runs; includes connection and billing run, not fixture setup or hashing",
+  "results": [
+    {
+      "clients": 1,
+      "groups": 120,
+      "source_rows": 240,
+      "execute_calls": 7,
+      "repeats": 3,
+      "median_ms": 92.975,
+      "wall_ms": [
+        92.975,
+        146.064,
+        64.7
+      ],
+      "peak_python_bytes": 158249,
+      "rss_baseline_bytes": 37822464,
+      "rss_peak_bytes": 52932608,
+      "totals": {
+        "net": "1700.00",
+        "vat": "340.00",
+        "total": "2040.00"
+      },
+      "fingerprint": "5f5b163636739cef0bedfcff34edb93405beefc01e9d37d302e049219375c683"
+    },
+    {
+      "clients": 10,
+      "groups": 1200,
+      "source_rows": 2400,
+      "execute_calls": 7,
+      "repeats": 3,
+      "median_ms": 236.288,
+      "wall_ms": [
+        236.288,
+        125.148,
+        248.473
+      ],
+      "peak_python_bytes": 1153265,
+      "rss_baseline_bytes": 37838848,
+      "rss_peak_bytes": 55029760,
+      "totals": {
+        "net": "87265.00",
+        "vat": "17453.00",
+        "total": "104718.00"
+      },
+      "fingerprint": "5548a8332b9c4b4f45ff735dd500afa2dd1a7536d1a3c3177b2f873e331387ec"
+    },
+    {
+      "clients": 50,
+      "groups": 6000,
+      "source_rows": 12000,
+      "execute_calls": 7,
+      "repeats": 3,
+      "median_ms": 433.563,
+      "wall_ms": [
+        480.959,
+        433.563,
+        405.357
+      ],
+      "peak_python_bytes": 5756457,
+      "rss_baseline_bytes": 37888000,
+      "rss_peak_bytes": 70098944,
+      "totals": {
+        "net": "641360.00",
+        "vat": "128272.00",
+        "total": "769632.00"
+      },
+      "fingerprint": "010a319bfa0413eca1d2a39866766b7273ddeac23271309d99919c7f78c65552"
+    },
+    {
+      "clients": 100,
+      "groups": 12000,
+      "source_rows": 24000,
+      "execute_calls": 7,
+      "repeats": 3,
+      "median_ms": 1076.393,
+      "wall_ms": [
+        1076.393,
+        879.366,
+        1338.929
+      ],
+      "peak_python_bytes": 11551464,
+      "rss_baseline_bytes": 37842944,
+      "rss_peak_bytes": 89018368,
+      "totals": {
+        "net": "1651990.00",
+        "vat": "330398.00",
+        "total": "1982388.00"
+      },
+      "fingerprint": "4382dabb15af5ff872ec41907a33ba5f28adbeae2f5ea7c0f8c5daadf1a53ade"
+    }
+  ]
+}

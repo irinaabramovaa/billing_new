@@ -12,6 +12,8 @@ from .payers import payer_aliases, resolve_payers, reconcile_details
 ROOT = Path(__file__).resolve().parents[1]
 TRAFFIC = (ROOT / "sql/traffic.sql").read_text(encoding="utf-8")
 SERVICES = (ROOT / "sql/services.sql").read_text(encoding="utf-8")
+TRAFFIC_BATCH = (ROOT / "sql/traffic_batch.sql").read_text(encoding="utf-8")
+SERVICES_BATCH = (ROOT / "sql/services_batch.sql").read_text(encoding="utf-8")
 PAYER_DIAGNOSTICS = (ROOT / "sql/payer_diagnostics.sql").read_text(encoding="utf-8")
 
 
@@ -56,30 +58,82 @@ def client_directory(cur):
     return list(directory.values())
 
 
-def load_services(cur, client, start, end):
-    cur.execute(SERVICES, dict(client_id=client["id"], start=start, end=end))
-    services = {}
-    for row in cur.fetchall():
-        s = dict(row)
-        code = s["code"]
-        if code in services or (s["fixed_id"] is None) == (s["tiered_id"] is None):
-            raise BillingError(f"{code} — нужен ровно один тариф на период. Проверьте даты.")
-        first, last = max(start, s["valid_from"] or start), min(end, s["valid_to"] or end)
-        if first > last or s["tariff_start"] > first or (s["tariff_end"] or last) < last:
-            raise BillingError(f"{code} — тариф не покрывает все дни действия услуги.")
-        s["first"], s["last"] = first, last
-        s["zones"] = []
-        services[code] = s
-    if not services:
-        raise BillingError("В выбранном периоде у клиента нет действующих услуг.")
-    tiers = {s["tiered_id"]: s for s in services.values() if s["tiered_id"] is not None}
+def _add_service(services, s, start, end):
+    code = s["code"]
+    if code in services or (s["fixed_id"] is None) == (s["tiered_id"] is None):
+        raise BillingError(f"{code} — нужен ровно один тариф на период. Проверьте даты.")
+    first, last = max(start, s["valid_from"] or start), min(end, s["valid_to"] or end)
+    if first > last or s["tariff_start"] > first or (s["tariff_end"] or last) < last:
+        raise BillingError(f"{code} — тариф не покрывает все дни действия услуги.")
+    s["first"], s["last"] = first, last
+    s["zones"] = []
+    services[code] = s
+
+
+def _load_zones(cur, tiers):
     if tiers:
         cur.execute('''SELECT tiered_tariff_id, from_units, to_units, unit_price
                        FROM billing."TariffZone" WHERE tiered_tariff_id = ANY(%s)
                        ORDER BY tiered_tariff_id, from_units''', (list(tiers),))
         for zone in cur:
             tiers[zone["tiered_tariff_id"]]["zones"].append(dict(zone))
+
+
+def load_services(cur, client, start, end):
+    cur.execute(SERVICES, dict(client_id=client["id"], start=start, end=end))
+    services = {}
+    for row in cur.fetchall():
+        _add_service(services, dict(row), start, end)
+    if not services:
+        raise BillingError("В выбранном периоде у клиента нет действующих услуг.")
+    _load_zones(cur, {s["tiered_id"]: s for s in services.values() if s["tiered_id"] is not None})
     return services
+
+
+def load_services_batch(cur, clients, start, end):
+    """Одна выборка услуг/тарифов и, при наличии ступенчатых, одна выборка зон.
+
+    clients — словарь выбранных клиентов в порядке расчёта. Структура каждого
+    результата соответствует load_services; client_id служит только ключом группировки.
+    """
+    result = {code: {} for code in clients}
+    if not result:
+        return result
+    by_id = {}
+    for code, client in clients.items():
+        if client["code"] != code or client["id"] in by_id:
+            raise BillingError(f"{code} — неоднозначный ключ клиента при загрузке услуг.")
+        by_id[client["id"]] = code
+    cur.execute(SERVICES_BATCH, dict(client_ids=list(by_id), start=start, end=end))
+    # Сначала разделяем строки по клиентам; проверки выполняем в порядке запроса.
+    rows = {code: [] for code in clients}
+    for i, row in enumerate(cur):
+        if i % 1024 == 0:
+            checkpoint()
+        service = dict(row)
+        owner = by_id.get(service.pop("client_id"))
+        if owner is None:
+            raise BillingError("Загрузка услуг вернула невыбранного клиента.")
+        rows[owner].append(service)
+
+    tiers = {}
+    for code, services in result.items():
+        checkpoint()
+        try:
+            for service in rows.pop(code):
+                _add_service(services, service, start, end)
+            if not services:
+                raise BillingError("В выбранном периоде у клиента нет действующих услуг.")
+            for service in services.values():
+                tier_id = service["tiered_id"]
+                if tier_id is not None:
+                    if tier_id in tiers:
+                        raise BillingError("Ступенчатый тариф соответствует нескольким услугам.")
+                    tiers[tier_id] = service
+        except BillingError as exc:
+            raise BillingError(f"{code} — {exc}") from exc
+    _load_zones(cur, tiers)
+    return result
 
 
 def validate_payers(cur, start, end, *, selected=(), aliases=None):
@@ -103,6 +157,42 @@ def load_traffic(cur, code, start, end, *, scope=None):
         traffic = []
     reconcile_details(code, traffic, scope)
     return traffic
+
+
+def load_traffic_batch(cur, codes, start, end, *, scope):
+    """Единая выборка по whitelist из предварительной проверки плательщиков.
+
+    При этом ключ группировки — именно код клиента, не нормализованная метка;
+    каждая строка источника относится максимум к одному выбранному клиенту.
+    """
+    codes = tuple(codes)
+    result = {code: [] for code in codes}
+    if len(result) != len(codes) or (scope.start, scope.end) != (start, end):
+        raise BillingError("Проверка плательщиков не относится к клиентам или периоду расчёта.")
+    owners = {}
+    for code in codes:
+        if code not in scope.selected or code not in scope.labels or code not in scope.expected:
+            raise BillingError(f"{code} — проверка плательщиков не относится к клиенту расчёта.")
+        for label in scope.labels[code]:
+            # Не передаём повторную/пустую метку в JOIN, даже при повреждении scope.
+            if not isinstance(label, str) or not label.strip() or label in owners:
+                raise BillingError(f"{code} — неоднозначная карта меток плательщиков.")
+            owners[label] = code
+    if owners:
+        cur.execute(TRAFFIC_BATCH, dict(payer_labels=list(owners), payer_codes=list(owners.values()),
+                                       start=start, end=end))
+        for i, row in enumerate(cur):
+            if i % 1024 == 0:
+                checkpoint()
+            traffic = dict(row)
+            code = traffic.pop("payer_code")
+            if code not in result:
+                raise BillingError("Загрузка трафика вернула невыбранного плательщика.")
+            result[code].append(traffic)
+    for code, traffic in result.items():
+        checkpoint()
+        reconcile_details(code, traffic, scope)
+    return result
 
 
 def load_extra(cur, code, start, end, *, demo):
