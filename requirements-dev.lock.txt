@@ -1,0 +1,23 @@
+# Полный набор зависимостей тестового окружения Python 3.12.
+# Версии проверяются совместно; обновлять только с полным демо-прогоном.
+annotated-doc==0.0.7
+annotated-types==0.9.0
+anyio==4.17.0
+click==8.5.1
+et_xmlfile==2.0.0
+fastapi==0.170.1
+h11==0.16.0
+httpcore2==2.18.4
+httpx2==2.18.4
+idna==3.22
+lxml==6.2.1
+openpyxl==3.1.5
+opentelemetry-api==1.46.2
+psycopg2-binary==2.9.13
+pydantic==2.14.4
+pydantic_core==2.50.5
+starlette==1.11.2
+truststore==0.10.5
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.58.0

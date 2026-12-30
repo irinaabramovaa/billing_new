@@ -7,6 +7,7 @@ from openpyxl import load_workbook
 from copy import copy
 
 from .excel_pivot import refresh_pivot
+from .excel_limits import number, text, value as check_value
 from .excel_writer import save_workbook
 from .operations import checkpoint
 from .pricing import BillingError, ZERO
@@ -19,6 +20,7 @@ INTEGER = '#,##0'
 
 
 def literal(cell, value):
+    check_value(value)
     cell.value = value
     if isinstance(value, str):
         cell.data_type = "s"
@@ -44,6 +46,7 @@ def serialize(book, values):
             for formula in root.iter(ns+"f"):
                 c = formula.getparent()
                 value = cache[c.get("r")]
+                number(value)
                 node = c.find(ns+"v")
                 if node is None:
                     node = ET.SubElement(c, ns+"v")
@@ -95,12 +98,13 @@ def excel(bill, params):
     def formula(ws, key, expression, value):
         if len(expression) >= 8192:
             raise BillingError(f"Формула {key} превышает ограничение длины в Excel.")
+        number(value)
         ws[key] = "=" + expression
         file = f"xl/worksheets/sheet{wb.index(ws)+1}.xml"
         values.setdefault(file,{})[key]=value
 
     ref["A1"]=f"Курс USD ({params['end']:%d.%m.%Y})"
-    ref["B1"]=params["usd_rate"]
+    literal(ref["B1"], params["usd_rate"])
     ref["B2"]=1000000
     ref.column_dimensions["A"].width=30
     ref.column_dimensions["B"].width=23
@@ -123,7 +127,7 @@ def excel(bill, params):
             rates.update((price, s["currency"]) for price in prices)
         if len(rates) == 1:
             price, currency = rates.pop()
-            ref[cell] = price
+            literal(ref[cell], price)
             if currency == "RUB":
                 ref[cell].number_format = CASH+' "₽"'
             rate_cells[kind] = f"'справочное'!{cell}"
@@ -140,12 +144,14 @@ def excel(bill, params):
     last = max(2, len(data)+1)
     for s in addresses:
         if not standard(s):
+            number(s["units"])
             packets[s["code"]] = str(s["units"])
             continue
         volume = "G4"
         if len(addresses) > 1:
             key = (s["gateway"].replace("~","~~").replace("*","~*")
                    .replace("?","~?").replace('"','""'))
+            text("=" + key, limit=255)
             volume = (f"""SUMIF('статистика'!$D$2:$D${last},"={key}","""
                       f"'статистика'!$K$2:$K${last})")
         packets[s["code"]] = f"ROUNDUP({volume}/'справочное'!$B$2,0)"
@@ -154,10 +160,12 @@ def excel(bill, params):
     def charge(s):
         if not standard(s):
             # Стандартные формулы Excel не описывают произвольный модуль.
+            number(s["amount"])
             return format(s["amount"], "f")
         kind = s["kind"]
         fx = "*'справочное'!$B$1" if s["currency"] == "USD" else ""
         if kind != "symbols":
+            number(s["parts"][0]["price"])
             price = rate_cells.get(kind, format(s["parts"][0]["price"], "f"))
             days, month_days = fixed_days(s["first"], s["last"], params["start"], params["end"])
             # Ставка в справочнике остаётся месячной. Сначала пропорция
@@ -168,12 +176,17 @@ def excel(bill, params):
         tiers = []
         for zone in s["zones"]:
             lo, hi = zone["from_units"], zone["to_units"]
+            number(lo-1)
+            if hi is not None:
+                number(hi)
+            number(zone["unit_price"])
             price = rate_cells.get(kind, format(zone["unit_price"], "f"))
             top = f"MIN({units},{hi})" if hi is not None else units
             qty = f"MAX(0,{top}-{lo-1})" if lo > 1 else top
             tiers.append(f"ROUND({qty}*{price}{fx},2)")
         amount = "+".join(tiers)
         if s["minimum"]:
+            number(s["minimum"])
             amount = f"MAX(ROUND({s['minimum']:f}{fx},2),{amount})"
         return amount
 

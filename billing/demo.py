@@ -46,7 +46,12 @@ def sandbox(seed=True):
         auth.unlink()
         dsn = f"host=127.0.0.1 port={port} user=demo password={password} dbname=postgres connect_timeout=5"
         try:
-            run("pg_ctl", "-l", str(base / "postgres.log"), "-o", f"-h 127.0.0.1 -p {port}", "-w", "start")
+            # Unix sockets are unnecessary: all sandbox connections use loopback TCP.
+            # Avoid the system socket directory (not writable on hosted CI runners).
+            options = f"-h 127.0.0.1 -p {port}"
+            if os.name != "nt":
+                options += " -c unix_socket_directories="
+            run("pg_ctl", "-l", str(base / "postgres.log"), "-o", options, "-w", "start")
             with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
                 for file in (["demo.sql", "fixtures.sql"] if seed else ["demo.sql"]):
                     cur.execute((ROOT / "sql" / file).read_text(encoding="utf-8"))

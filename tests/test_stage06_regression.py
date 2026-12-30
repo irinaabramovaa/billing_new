@@ -29,6 +29,7 @@ from billing.operations import Capacity, LIMITS, Limit
 from billing.snapshots import Snapshots
 from billing.web import create_app
 from tests.test_calculation import request
+from tests.demo_word_fixture import demo_word_fixtures
 
 
 def office_fingerprint(content):
@@ -54,7 +55,7 @@ def extract_member(content, name):
 
 class FrozenSnapshot(TestCase):
     def test_source_changes_do_not_change_old_or_unrendered_snapshot_documents(self):
-        with sandbox() as dsn:
+        with demo_word_fixtures(), sandbox() as dsn:
             rules = profiles(ROOT/'profiles.demo.json')
             params = request('A1', 'B2', 'C3', 'D4').model_dump(mode='json')
             with TestClient(create_app(dsn, rules, True), base_url='http://localhost') as client:

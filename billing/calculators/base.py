@@ -27,11 +27,14 @@ class Context:
     traffic: tuple[Mapping, ...] = ()
 
 
-Money = Annotated[Decimal, Field(ge=0, decimal_places=2, allow_inf_nan=False)]
+# Денежное начисление должно помещаться в существующий BillingResult.amount
+# numeric(15,2). Не ограничиваем этим полем точность исходной ставки Part.price.
+MAX_MONEY = Decimal("9999999999999.99")
+Money = Annotated[Decimal, Field(ge=0, le=MAX_MONEY, decimal_places=2, allow_inf_nan=False)]
 
 
 class Part(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
+    model_config = ConfigDict(strict=True, extra="forbid", revalidate_instances="always")
 
     label: str = Field(min_length=1)
     qty: int | None = Field(ge=0)
@@ -45,7 +48,9 @@ class Part(BaseModel):
 
 
 class Result(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
+    # Custom module может вернуть не только dict, но и ранее созданную модель,
+    # которую успел изменить. Проверяем заново и Result, и каждую вложенную Part.
+    model_config = ConfigDict(strict=True, extra="forbid", revalidate_instances="always")
 
     units: int = Field(ge=0)
     parts: list[Part]

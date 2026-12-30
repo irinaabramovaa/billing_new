@@ -1,9 +1,11 @@
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
 from fractions import Fraction
 from http.client import HTTPException
 import re
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, build_opener
 from xml.etree import ElementTree as ET
 
 from .operations import checkpoint, remaining_ms
@@ -11,6 +13,40 @@ from .pricing import BillingError
 
 
 MAX_RESPONSE_BYTES = 500_000
+_OFFICIAL_ENDPOINT = "https://www.cbr.ru/scripts/XML_daily.asp"
+_OFFICIAL_URL = re.compile(re.escape(_OFFICIAL_ENDPOINT) + r"\?date_req=[0-9]{2}/[0-9]{2}/[0-9]{1,4}")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Не переходим по Location, даже если следующий адрес похож на ЦБ."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise ValueError("Перенаправление при получении курса USD запрещено")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+@contextmanager
+def urlopen(url, *, timeout):
+    """Локальный transport ЦБ: стандартная HTTPS/TLS, без redirect и fallback.
+
+    URL формируется самим usd_on. Не устанавливаем глобальный opener, чтобы
+    политика ЦБ не влияла на другие операции или параллельные запросы.
+    """
+    if not _OFFICIAL_URL.fullmatch(url):
+        raise ValueError("Неожиданный адрес запроса ЦБ")
+    try:
+        response = build_opener(_NoRedirect()).open(url, timeout=timeout)
+    except HTTPError as exc:
+        # HTTPError тоже может владеть ещё открытым сетевым ответом.
+        exc.close()
+        raise
+    with response:
+        if response.geturl() != url:
+            # Проверяем также фактический URL: тот же HTTPS host/path и дата.
+            raise ValueError("Неожиданный адрес ответа ЦБ")
+        yield response
 
 
 def cbr_today():
@@ -46,7 +82,7 @@ def _exact_rate(item):
 def usd_on(day: date):
     if day > cbr_today():
         raise BillingError("Дата официального курса USD ещё не наступила.")
-    url = f"https://www.cbr.ru/scripts/XML_daily.asp?date_req={day:%d/%m/%Y}"
+    url = f"{_OFFICIAL_ENDPOINT}?date_req={day:%d/%m/%Y}"
     try:
         checkpoint()
         with urlopen(url, timeout=min(8, remaining_ms() / 1000)) as response:
