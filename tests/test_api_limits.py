@@ -82,7 +82,7 @@ class ApiLimits(TestCase):
             run.assert_not_called()
             self.assertEqual(client.post("/api/calculate", json=dict(PARAMS, clients=codes)).status_code, 200)
             run.assert_called_once()
-        with patch("billing.web.Snapshots.get_snapshot") as get:
+        with patch("billing.web.Snapshots.borrow") as get:
             for token, code in [("X" * 31, "A"), ("X" * 33, "A"), ("!" * 32, "A"),
                                 ("X" * 32, "A" * 11), ("X" * 32, None)]:
                 body = dict(snapshot=token, client=code, format="act")

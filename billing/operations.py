@@ -81,6 +81,41 @@ def remaining_ms(default=120_000):
     return max(1, min(default, int(op.remaining * 1000)))
 
 
+_UNSET = object()
+
+
+class _ResultLease:
+    """Передаёт ресурс из worker только получившему его запросу.
+
+    Отмена может произойти до или сразу после возврата worker. В обоих случаях
+    ресурс закрывает одна сторона; очистка не зависит от работы event loop.
+    """
+
+    def __init__(self, discard):
+        self._discard = discard
+        self._value = _UNSET
+        self._abandoned = False
+        self._lock = Lock()
+
+    def publish(self, value):
+        with self._lock:
+            if not self._abandoned:
+                self._value = value
+                return
+        self._discard(value)
+
+    def claim(self):
+        with self._lock:
+            self._value = _UNSET
+
+    def abandon(self):
+        with self._lock:
+            self._abandoned = True
+            value, self._value = self._value, _UNSET
+        if value is not _UNSET:
+            self._discard(value)
+
+
 @dataclass
 class Operation:
     name: str
@@ -92,6 +127,7 @@ class Operation:
     reason: str = "ok"
     clients: int = 0
     unavailable: int = 0
+    _resources: list = field(default_factory=list, repr=False)
 
     @property
     def remaining(self):
@@ -101,22 +137,36 @@ class Operation:
         if self.cancelled.is_set() or self.remaining <= 0:
             raise Expired
 
-    def _worker(self, fn, args):
+    def close_resources(self):
+        """Страховка промежутка между возвратом handler и вызовом Response."""
+        resources, self._resources = self._resources, []
+        for discard, value in resources:
+            try:
+                discard(value)
+            except Exception:
+                # Не скрываем исходный статус или исключение операции.
+                if self.reason == "ok":
+                    self.reason = "cleanup_error"
+
+    def _worker(self, fn, args, lease):
         token = _current.set(self)
         try:
             self.check()
             value = fn(*args)
+            if lease is not None:
+                lease.publish(value)
             self.check()
             return value
         finally:
             _current.reset(token)
             self.capacity.release(self.name)
 
-    async def run(self, request, fn, *args):
+    async def run(self, request, fn, *args, discard=None):
         self.check()
         self.capacity.acquire(self.name)
+        lease = _ResultLease(discard) if discard is not None else None
         try:
-            work = asyncio.get_running_loop().run_in_executor(None, self._worker, fn, args)
+            work = asyncio.get_running_loop().run_in_executor(None, self._worker, fn, args, lease)
         except BaseException:
             self.capacity.release(self.name)
             raise
@@ -125,8 +175,10 @@ class Operation:
             while (await request.receive())["type"] != "http.disconnect":
                 pass
 
-        watch = asyncio.create_task(disconnected())
+        watch = None
+        received = False
         try:
+            watch = asyncio.create_task(disconnected())
             done, _ = await asyncio.wait((work, watch), timeout=max(0, self.remaining),
                                          return_when=asyncio.FIRST_COMPLETED)
             if watch in done:
@@ -135,10 +187,19 @@ class Operation:
             if work not in done:
                 raise Expired
             self.check()
-            return work.result()
+            result = work.result()
+            if lease is not None:
+                self._resources.append((discard, result))
+                lease.claim()
+            received = True
+            return result
         finally:
-            watch.cancel()
+            if watch is not None:
+                watch.cancel()
             if not work.done():
                 self.cancelled.set()
+            if lease is not None and not received:
+                self.cancelled.set()
+                lease.abandon()
             # Забираем исключение и при одновременном завершении запроса и отключении.
             work.add_done_callback(lambda future: None if future.cancelled() else future.exception())

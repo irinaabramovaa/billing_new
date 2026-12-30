@@ -81,7 +81,7 @@ class Timeout(TestCase):
             release.wait(4)
             return {"request": {}, "bills": []}
 
-        with patch("billing.web.run", side_effect=delayed), patch("billing.web.Snapshots.put") as publish:
+        with patch("billing.web.run", side_effect=delayed), patch("billing.web.Snapshots.publish") as publish:
             with TestClient(app, base_url="http://localhost") as client:
                 try:
                     self.assertEqual(client.post("/api/calculate", json=params).status_code, 504)
