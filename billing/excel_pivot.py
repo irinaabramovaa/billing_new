@@ -7,6 +7,8 @@ from openpyxl.pivot.fields import Index, Missing, Number, Text, DateTimeField
 from openpyxl.pivot.record import Record, RecordList
 from openpyxl.pivot.table import RowColItem, FieldItem
 
+from .excel_limits import number, text
+
 
 def refresh_pivot(ws, data):
     pivot, = ws._pivots
@@ -15,6 +17,12 @@ def refresh_pivot(ws, data):
     for row in data:
         counts[row[6]][0] += row[8]
         counts[row[6]][1] += row[9]
+    for key, totals in counts.items():
+        text(key)
+        for total in totals:
+            number(total)
+    for i in (0, 1):
+        number(sum(v[i] for v in counts.values()))
     labels = sorted(counts)
     indices = {k: i for i, k in enumerate(labels)}
     cache.cacheSource.worksheetSource.ref = f"A1:K{max(2,len(data)+1)}"
@@ -44,8 +52,10 @@ def refresh_pivot(ws, data):
             elif value is None:
                 cells.append(Missing())
             elif i >= 8:
+                number(value)
                 cells.append(Number(v=value))
             else:
+                text(str(value))
                 cells.append(Text(v=str(value)))
         return Record(_fields=cells)
 

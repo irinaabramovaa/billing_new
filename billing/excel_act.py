@@ -51,7 +51,7 @@ def setup(ws):
 def write_box(ws,row,start,end,text,*,bold=False,align="left",grid=False,number=False,height=1):
     cell=ws.cell(row,start)
     if number and re.fullmatch(r"\d[\d \u00a0]*(?:,\d{2})?",text):
-        cell.value=Decimal(text.replace(" ","").replace("\u00a0","").replace(",","."))
+        literal(cell, Decimal(text.replace(" ","").replace("\u00a0","").replace(",",".")))
         cell.number_format=CASH if "," in text else INTEGER
     else:
         literal(cell,text)
@@ -63,7 +63,10 @@ def write_box(ws,row,start,end,text,*,bold=False,align="left",grid=False,number=
     if start!=end or height>1:
         ws.merge_cells(start_row=row,end_row=row+height-1,start_column=start,end_column=end)
     lines=sum(max(1,len(wrap(part, max(5,(end-start+1)*9-2)))) for part in text.split("\n"))
-    return (lines*17+10)/height
+    row_height = (lines*17+10)/height
+    if row_height > 409.5:
+        raise BillingError("Текст акта превышает высоту строки Excel.")
+    return row_height
 
 
 def write_table(ws,node,row,appendix):

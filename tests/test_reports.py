@@ -21,8 +21,9 @@ from billing.pricing import BillingError
 from billing.report_data import act_data, by_client
 from billing.snapshots import Snapshots, preview
 from billing.web import create_app
-from billing.word import word, fields, paragraph_text
+from billing.word import W, word, fields, paragraph_text
 from tests.test_calculation import request
+from tests.demo_word_fixture import demo_word_fixtures
 
 
 def book(content, values=False):
@@ -32,6 +33,7 @@ def book(content, values=False):
 class Reports(TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.enterClassContext(demo_word_fixtures())
         cls.dsn=cls.enterClassContext(sandbox())
         cls.rules=profiles(ROOT/"profiles.demo.json")
         cls.result=run(cls.dsn,cls.rules,request(*cls.rules),demo=True)
@@ -141,7 +143,23 @@ class Reports(TestCase):
                     stem = f"{code}_2026-06-30"
                     self.assertIn("статистика", book(files.read(stem + ".xlsx")).sheetnames)
                     with ZipFile(BytesIO(files.read(stem + "_act.docx"))) as doc:
-                        text = paragraph_text(ET.fromstring(doc.read("word/document.xml")))
+                        self.assertIsNone(doc.testzip())
+                        xml = ET.fromstring(doc.read("word/document.xml"))
+                        text = paragraph_text(xml)
+                        self.assertEqual(paragraph_text(ET.fromstring(doc.read("word/header1.xml"))),
+                                         "Учебный заголовок 30.06.2026")
+                        gross = f"{int(self.bill(code)['total']):,}".replace(",", " ") + ",00"
+                        self.assertEqual(paragraph_text(ET.fromstring(doc.read("word/footer1.xml"))),
+                                         "Учебный итог " + gross)
+                        # One or multiple unrelated client service tables, and
+                        # C3's explicit two 3-row blocks with internal merges.
+                        tables = list(xml.iter(W+"tbl"))
+                        expected_rows = {"A1": [2], "B2": [2], "C3": [4,7,3,2], "D4": [2,2,2]}
+                        self.assertEqual([len(t.findall(W+"tr")) for t in tables], expected_rows[code])
+                        if code == "C3":
+                            merges = list(tables[1].iter(W+"vMerge"))
+                            self.assertEqual([m.get(W+"val", "continue") for m in merges],
+                                             ["restart", "continue", "continue"] * 2)
                     self.assertEqual(sum(amounts), self.bill(code)["total"])
                     for amount in amounts:
                         self.assertIn(f"{amount:,}".replace(",", " ") + ",00", text)

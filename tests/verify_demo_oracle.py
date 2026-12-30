@@ -12,6 +12,7 @@ from billing.engine import run
 from billing.models import Request, profiles
 from billing.report_data import act_data, display_lines
 from billing.web import create_app
+from tests.demo_word_fixture import demo_word_fixtures
 import hashlib
 
 # Oracle derived independently by hand from fixtures.sql and profiles.demo.json.
@@ -44,7 +45,7 @@ def as_num(x): return None if x is None else D(str(x))
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("Usage: python -m tests.verify_demo_oracle out/p1_oracle.json")
-    with sandbox() as dsn:
+    with demo_word_fixtures(), sandbox() as dsn:
      rules=profiles(ROOT/'profiles.demo.json')
      req=Request(start='2026-06-01',end='2026-06-30',clients=list(expected),usd_rate='90',vat_percent='20')
      result=run(dsn,rules,req,demo=True)
@@ -93,7 +94,7 @@ if __name__ == "__main__":
                  ["30 500","31",fmt(65),fmt(2015),fmt(2418)],
                  ["12 500","13",fmt(70),fmt(910),fmt(1092)],
                  ["1","1 000 001"],["4"],[fmt(21600),fmt(25920)],
-                 ["499 000"],["6"],[fmt(13500),fmt(16200)],
+                 ["2","499 000"],["6"],[fmt(13500),fmt(16200)],
                  [fmt(1350),fmt(1620)],[fmt(1800),fmt(2160)],[fmt(4500),fmt(5400)]],
           'D4': [["100 000","100",fmt(10000),fmt(12000)],
                  ["43 000","43",fmt(2730),fmt(3276)],[fmt(800),fmt(960)]],
@@ -102,6 +103,14 @@ if __name__ == "__main__":
          print(code,'DOCX numeric rows checked:',len(rows_expected[code]))
          totals= {'A1':[16644],'B2':[16644],'C3':[15510,51300,0],'D4':[16236]}
          for n in totals[code]: assert fmt(n) in full_text,(code,n)
+         # The synthetic fixture includes a real header/footer and two
+         # independent, internally merged 3-row C3 symbol blocks.
+         assert_eq(all_text(ET.fromstring(doc.read('word/header1.xml'))),'Учебный заголовок 30.06.2026',code+' header')
+         expected_gross=sum(expected[code][service][2] for service in expected[code])*D('1.2')
+         assert_eq(all_text(ET.fromstring(doc.read('word/footer1.xml'))),'Учебный итог '+fmt(int(expected_gross)),code+' footer')
+         if code=='C3':
+          merges=list(xml.iter(w+'vMerge'))
+          assert_eq([m.get(w+'val','continue') for m in merges],['restart','continue','continue']*2,'C3 merge structure')
          # verify canonical XML of all generated document and header/footer parts; no doc files saved.
          artifact[code]['docx']={n:hashlib.sha256(doc.read(n)).hexdigest() for n in doc.namelist() if re.fullmatch(r'word/(document|header\d*|footer\d*)\.xml',n)}
         wb=load_workbook(BytesIO(archive.read(stem+'.xlsx')),data_only=True)

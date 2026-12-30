@@ -1,6 +1,5 @@
+-c requirements-dev.lock.txt
 -r requirements.txt
 
-# FastAPI TestClient and its HTTP transport, tested together.
-fastapi==0.170.1
-starlette==1.11.2
+# FastAPI TestClient with its locked HTTP transport.
 httpx2==2.18.4

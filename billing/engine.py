@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from . import repository as db
 from .cbr import cbr_today, usd_on
-from .calculators.base import Context, Result
+from .calculators.base import Context, MAX_MONEY, Result
 from .calculators.registry import resolve
 from .operations import Expired, checkpoint
 from .models import Request
@@ -26,7 +26,13 @@ def _charge(code, service, rule, volume, req, module, params, rows):
     try:
         result = Result.model_validate(module.calculate(ctx, params))
     except ValidationError as exc:
-        raise BillingError(f"Методика {module.id} вернула некорректную детализацию начислений.") from exc
+        errors = exc.errors(include_input=False, include_context=False, include_url=False)
+        if any(error["type"] == "less_than_equal" and error["loc"][-1:] == ("amount",)
+               for error in errors):
+            raise BillingError(f"Методика {module.id} вернула начисление выше допустимой денежной суммы.") from None
+        raise BillingError(f"Методика {module.id} вернула некорректную детализацию начислений.") from None
+    except DecimalException:
+        raise BillingError(f"Методика {module.id} не смогла рассчитать денежную сумму.") from None
     parts = [part.as_line() for part in result.parts]
     if any(part.source_count is not None for part in result.parts):
         if volume is None or sum(part.source_count or 0 for part in result.parts) != volume:
@@ -78,19 +84,27 @@ def _display_lines(charge):
         yield dict(code=code, title=title, qty=charge["units"], unit=unit, amount=charge["amount"])
 
 
+def _check_total(amount, *, bounded=True):
+    """Итоги клиента представимы в numeric(15,2), общий итог не строка БД."""
+    if not amount.is_finite() or amount < ZERO or (bounded and amount > MAX_MONEY) or amount != money(amount):
+        raise BillingError("Итог начислений выходит за допустимые денежные пределы.")
+    return amount
+
+
 def calculate(client, services, profile, traffic, req):
     volumes = route(services, profile, traffic)
     reconciliation = reconcile_routing(traffic, volumes)
     charges = list(_charges(services, profile, volumes, traffic, req))
     lines = [line for charge in charges for line in _display_lines(charge)]
-    net = sum((charge["amount"] for charge in charges), ZERO)
+    net = _check_total(sum((charge["amount"] for charge in charges), ZERO))
     if net != sum(line["amount"] for line in lines):
         raise BillingError("Расхождение итогов акта и начислений.")
-    vat = money(net * req.vat_percent / Decimal(100))
+    vat = _check_total(money(net * req.vat_percent / Decimal(100)))
+    total = _check_total(net + vat)
     return dict(client=client, contract=profile.contract, act_format=profile.act_format,
                 lines=lines, services=charges, traffic=traffic,
                 excluded=reconciliation["excluded"]["groups"], routing_reconciliation=reconciliation,
-                net=net, vat=vat, total=net + vat)
+                net=net, vat=vat, total=total)
 
 
 def _official_rate(req, profiles, services_by_client):
@@ -174,9 +188,13 @@ def run(dsn, profiles, req, *, persist=False, demo=False):
                 raise BillingError(f"{code} — {exc}") from exc
         if persist and any(b["excluded"] for b in bills):
             raise BillingError("Нельзя сохранить расчёт с исключёнными группами трафика без согласования. Доступен предварительный просмотр.")
+        # Общая сумма нескольких клиентов может превышать предел одного
+        # начисления; проверяем корректность Decimal до сохранения черновика.
+        totals = {key: _check_total(sum((bill[key] for bill in bills), ZERO), bounded=False)
+                  for key in ("net", "vat", "total")}
         run_id = db.save(cur, req, bills) if persist else None
     result = dict(run_id=run_id, request=req.model_dump(), bills=bills, payer_diagnostics=scope.diagnostics,
-                  **{k: sum(b[k] for b in bills) for k in ("net", "vat", "total")})
+                  **totals)
     if official:
         result["usd_rate_info"] = rate_info
     return result
