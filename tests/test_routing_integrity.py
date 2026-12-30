@@ -155,7 +155,7 @@ class RoutingIntegrity(TestCase):
         db=engine.db
         services={'VVL':tariff('VVL'),'BSM':tariff('BSM',first=date(2026,6,10))}
         p={'X':profile(**BASE)}
-        with patch.object(db,'transaction',side_effect=lambda *a,**kw:nullcontext(None)),patch.object(db,'payer_aliases',return_value={},create=True),patch.object(db,'validate_payers',return_value=SimpleNamespace(diagnostics={'groups':1}),create=True),patch.object(db,'clients',return_value={'X':CLIENT}),patch.object(db,'load_services',return_value=services),patch.object(db,'load_traffic',side_effect=lambda *a,**kw:[group()]),patch.object(db,'save') as save:
+        with patch.object(db,'transaction',side_effect=lambda *a,**kw:nullcontext(None)),patch.object(db,'payer_aliases',return_value={},create=True),patch.object(db,'validate_payers',return_value=SimpleNamespace(diagnostics={'groups':1}),create=True),patch.object(db,'clients',return_value={'X':CLIENT}),patch.object(db,'load_services_batch',return_value={'X':services}),patch.object(db,'load_traffic_batch',side_effect=lambda *a,**kw:{'X':[group()]}),patch.object(db,'save') as save:
             result=engine.run('dummy',p,REQ)
             self.assertEqual(result['bills'][0]['excluded'],1);self.assertEqual(result['payer_diagnostics'],{'groups':1})
             with self.assertRaisesRegex(BillingError,'Нельзя сохранить'):
@@ -170,7 +170,7 @@ class RoutingIntegrity(TestCase):
         services={'VVL':tariff('VVL')}
         http=TestClient(create_app('dummy',p,True),base_url='http://localhost')
         params=dict(start='2026-06-01',end='2026-06-30',clients=['X'],vat_percent='20')
-        with patch.object(db,'transaction',side_effect=lambda *a,**kw:nullcontext(None)),patch.object(db,'payer_aliases',return_value={},create=True),patch.object(db,'validate_payers',return_value=SimpleNamespace(diagnostics={'groups':1}),create=True),patch.object(db,'clients',return_value={'X':CLIENT}),patch.object(db,'load_services',return_value=services),patch.object(db,'load_traffic',side_effect=lambda *a,**kw:[group()]),patch('billing.web.check_act',return_value={'act_available':False,'act_error':'Синтетический тест'}):
+        with patch.object(db,'transaction',side_effect=lambda *a,**kw:nullcontext(None)),patch.object(db,'payer_aliases',return_value={},create=True),patch.object(db,'validate_payers',return_value=SimpleNamespace(diagnostics={'groups':1}),create=True),patch.object(db,'clients',return_value={'X':CLIENT}),patch.object(db,'load_services_batch',return_value={'X':services}),patch.object(db,'load_traffic_batch',side_effect=lambda *a,**kw:{'X':[group()]}),patch('billing.web.check_act',return_value={'act_available':False,'act_error':'Синтетический тест'}):
             response=http.post('/api/calculate',json=params)
             self.assertEqual(response.status_code,422)
             self.assertIn('BSM',response.json()['error'])

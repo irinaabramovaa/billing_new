@@ -100,13 +100,16 @@ def run(dsn, profiles, req, *, persist=False, demo=False):
             raise BillingError("Выбранный клиент неактивен или отсутствует в базе.")
         scope = db.validate_payers(cur, req.start, req.end, selected=req.clients,
                                    aliases=db.payer_aliases(profiles))
+        selected = {code: catalog[code] for code in req.clients}
+        checkpoint()
+        services_by_client = db.load_services_batch(cur, selected, req.start, req.end)
+        checkpoint()
+        traffic_by_client = db.load_traffic_batch(cur, req.clients, req.start, req.end, scope=scope)
         for code in req.clients:
             checkpoint()
             try:
-                client, profile = catalog[code], profiles[code]
-                services = db.load_services(cur, client, req.start, req.end)
-                traffic = db.load_traffic(cur, code, req.start, req.end, scope=scope)
-                checkpoint()
+                client, profile = selected[code], profiles[code]
+                services, traffic = services_by_client[code], traffic_by_client[code]
                 bill = calculate(client, services, profile, traffic, req)
                 if profile.double_signature:
                     bill["extra"] = db.load_extra(cur, code, req.start, req.end, demo=demo)
