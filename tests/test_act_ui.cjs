@@ -34,7 +34,9 @@ function element(){
 }
 const $=id=>{assert.match(html,new RegExp(`id="${id}"|$^`));return get(id)};
 function get(id){if(!elements.has(id))elements.set(id,element());return elements.get(id)}
-for(const id of ['mode','form','status','output','period','start','end','rate','rate-note','vat','submit','all','count','clients','search','cbr'])$(id);
+for(const id of ['mode','form','status','output','period','start','end','rate','rate-note','vat','submit','all','count','clients','search'])$(id);
+assert.doesNotMatch(html,/id="cbr"/);
+assert.match(html,/<input[^>]*id="rate"[^>]*readonly/i);
 const output=get('output');let parsed=[];
 Object.defineProperty(output,'innerHTML',{get(){return this.markup || ''},set(markup){
   this.markup=markup;parsed.forEach(b=>b.isConnected=false);
@@ -49,22 +51,26 @@ const document={getElementById:get,createElement:element,body:element(),querySel
   if(selector==='.tab')return parsed.filter(b=>b.dataset.index!==undefined);
   return [];
 }};
-const response=(data,filename)=>({ok:true,headers:{get(key){return key==='content-type'?'application/json':key==='Content-Disposition'&&filename?`attachment; filename="${filename}"`:null}},async json(){return data},async blob(){return 'fixture'}});
+const response=(data,filename,ok=true)=>({ok,headers:{get(key){return key==='content-type'?'application/json':key==='Content-Disposition'&&filename?`attachment; filename="${filename}"`:null}},async json(){return data},async blob(){return 'fixture'}});
 const requests=[];
-const rateRequests=[],calcRequests=[];
-let delayedCatalog=null, badCalcResponse=false;
-let liveCatalog=false, liveMutate=null, waitLiveCalc=false, deliverLiveCalc=null;
-function liveResult(q,chosen){
+const calcRequests=[];
+let delayedCatalog=null, liveCatalog=false, mutateCalc=null, waitCalc=false, deliverCalc=null, failCalc=false;
+function calculationResult(q,chosen){
   // Selected DOC has USD; every other fake payer has RUB-only services.
-  const hasUsd=chosen.some(b=>b.client.code==='DOC'), actual=hasUsd?'99.125000':null;
+  const courses={"2026-06-30":["99.125000","99.125","2026-06-26"],
+    "2026-06-29":["104.500000","104.5","2026-06-26"],
+    "2026-05-31":["98.500000","98.5","2026-05-29"]};
+  const [raw,rate,published]=courses[q.end]||['102','102',q.end];
+  const hasUsd=chosen.some(b=>b.client.code==='DOC'), actual=hasUsd?raw:null;
   const serviceBills=chosen.map(b=>({...b,services:[{
     ...(b.services[0] || {code:'S',first:q.start,last:q.end,parts:[]}),
-    currency:b.client.code==='DOC'?'USD':'RUB',rate:b.client.code==='DOC'?'99.125':'1'
+    currency:b.client.code==='DOC'?'USD':'RUB',rate:b.client.code==='DOC'?rate:'1'
   }]}));
-  const data={snapshot:'live-test',request:{...q,usd_rate:actual},bills:serviceBills,
+  const data={snapshot:'auto-test',request:{...q,usd_rate:actual},bills:serviceBills,
     net:10*chosen.length,vat:2*chosen.length,total:12*chosen.length,
-    usd_rate_info:hasUsd?{source:'cbr',rate:'99.125',requested:q.end,published:'2026-06-26'}:null};
-  if(liveMutate)liveMutate(data);
+    usd_rate_info:hasUsd?{source:'cbr',rate,requested:q.end,published}:null,
+    payer_diagnostics:{reconciled:true,source:{rows:5,eligible_rows:4,paid:7,written:6,symbols:2,null_paid:1,null_written:0,null_symbols:0},statuses:{selected:{rows:3,eligible_rows:2,paid:5},nonselected:{rows:1},inactive:{rows:1}}}};
+  if(mutateCalc)mutateCalc(data);
   return response(data);
 }
 async function fetch(uri,opts){
@@ -74,18 +80,13 @@ async function fetch(uri,opts){
     {...catalog[1],active:false,services:[]}
   ]});
   if(uri==='/api/clients')return delayedCatalog || response({demo:!liveCatalog,clients:catalog});
-  if(uri.startsWith('/api/rate?day='))return new Promise((resolve,reject)=>{
-    rateRequests.push({day:uri.split('=')[1],resolve,reject});
-  });
+  if(uri.startsWith('/api/rate'))throw Error('Интерфейс не должен запрашивать отдельный курс');
   if(uri==='/api/calculate'){
-    const q=JSON.parse(opts.body),chosen=bills.filter(b=>q.clients.includes(b.client.code));
+    const q=JSON.parse(opts.body),chosen=q.clients.map(code=>bills.find(b=>b.client.code===code)).filter(Boolean);
     calcRequests.push(q);
-    if(liveCatalog){
-      const answer=liveResult(q,chosen);
-      if(waitLiveCalc)return new Promise(resolve=>{deliverLiveCalc=()=>resolve(answer)});
-      return answer;
-    }
-    return response({snapshot:'test',request:badCalcResponse?{...q,usd_rate:'123'}:q,bills:chosen,net:10*chosen.length,vat:2*chosen.length,total:12*chosen.length,payer_diagnostics:{reconciled:true,source:{rows:5,eligible_rows:4,paid:7,written:6,symbols:2,null_paid:1,null_written:0,null_symbols:0},statuses:{selected:{rows:3,eligible_rows:2,paid:5},nonselected:{rows:1},inactive:{rows:1}}}});
+    const answer=failCalc?response({error:'Не удалось получить официальный курс USD. Повторите запрос.'},null,false):calculationResult(q,chosen);
+    if(waitCalc)return new Promise(resolve=>{deliverCalc=()=>resolve(answer)});
+    return answer;
   }
   if(uri==='/api/export'){
     const q=JSON.parse(opts.body);exportCalls.push(q);
@@ -100,159 +101,104 @@ const act=()=>parsed.find(b=>b.dataset.export==='act'),detail=()=>parsed.find(b=
 function tab(code){const b=parsed.find(b=>b.dataset.index!==undefined&&b.textContent===code);assert.ok(b);b.onclick()}
 async function download(button,ext){assert.equal(button.disabled,false);await button.onclick();assert.equal(downloads.at(-1),`demo.${ext}`)}
 function input(id,value){get(id).value=value;get('form').oninput({target:{id}})}
-function quote(value,requested,published=requested){return response({rate:value,requested,published})}
 const rateInput=()=>get('rate').value;
 const rateNote=()=>get('rate-note').textContent;
 const calculate=()=>get('form').onsubmit();
-const requestRate=()=>get('cbr').onclick();
-function checkRate(value,end,source){
+function checkRate(value,end,published){
   assert.equal(rateInput(),value);
-  assert.equal(calcRequests.at(-1).usd_rate,value.replace(',','.'));
+  assert.equal(calcRequests.at(-1).usd_rate,null);
   assert.equal(calcRequests.at(-1).end,end);
-  assert.match(rateNote(),source);
-  assert.match(output.innerHTML,source);
-}
-async function rates(){
-  checkRate('90','2026-06-30',/учебный курс/);
-  // 1. Задержка ЦБ: кнопка и прямой submit заблокированы; изменение начала периода не отменяет запрос.
-  let pending=requestRate(), r=rateRequests.at(-1), calls=calcRequests.length;
-  assert.equal(r.day,'2026-06-30');assert.equal(rateInput(),'');
-  assert.equal(get('submit').disabled,true);assert.equal(get('cbr').disabled,true);
-  assert.match(rateNote(),/30\.06\.2026.*приостановлен/);
-  input('start','2026-06-02');input('vat','20');
-  await calculate();assert.equal(calcRequests.length,calls);
-  r.resolve(quote('99','2026-06-30','2026-06-29'));await pending;
-  assert.equal(get('submit').disabled,false);
-  input('start','2026-06-03');await calculate();
-  checkRate('99','2026-06-30',/ЦБ от 29\.06\.2026 на 30\.06\.2026/);
-  assert.equal(calcRequests.at(-1).start,'2026-06-03');
-  // 2. Ручной ввод отменяет запрос. Старый ответ не затрагивает уже полученный результат.
-  pending=requestRate(); r=rateRequests.at(-1);
-  input('rate','91,25');assert.equal(get('submit').disabled,false);
-  await calculate();checkRate('91,25','2026-06-30',/введён вручную[ ·]+на 30\.06\.2026/);
-  r.resolve(quote('100','2026-06-30'));await pending;
-  checkRate('91,25','2026-06-30',/введён вручную[ ·]+на 30\.06\.2026/);
-  const cancelled=requestRate(), cancelledRequest=rateRequests.at(-1);
-  input('rate','92');
-  const sameDay=requestRate(), sameDayRequest=rateRequests.at(-1);
-  sameDayRequest.resolve(quote('104','2026-06-30'));await sameDay;
-  cancelledRequest.reject(Error('Поздний отказ ЦБ'));await cancelled;
-  await calculate();checkRate('104','2026-06-30',/ЦБ от 30\.06\.2026 на 30\.06\.2026/);
-  // Подмена поля без input (например, автозаполнение) не должна выглядеть как полученный курс ЦБ.
-  calls=calcRequests.length;get('rate').value='777';await calculate();
-  assert.equal(rateInput(),'');assert.equal(calcRequests.length,calls);assert.match(rateNote(),/Проверьте курс/);
-  input('rate','91,25');
-  // 3. Смена конечной даты очищает даже ранее введённый вручную курс, оставляет явную подсказку.
-  input('end','2026-06-29');assert.equal(rateInput(),'');assert.match(rateNote(),/Дата окончания изменилась/);
-  input('vat','20');assert.match(rateNote(),/введите вручную/);
-  // 4. Смена конечной даты при незавершённом запросе. Ответы идут не по порядку.
-  const first=requestRate(), old=rateRequests.at(-1);
-  input('end','2026-06-28');assert.equal(get('cbr').disabled,false);
-  const second=requestRate(), newer=rateRequests.at(-1);
-  old.resolve(quote('88','2026-06-29'));await first;
-  assert.equal(get('submit').disabled,true);assert.equal(rateInput(),'');
-  newer.resolve(quote('102','2026-06-28'));await second;
-  await calculate();checkRate('102','2026-06-28',/ЦБ от 28\.06\.2026 на 28\.06\.2026/);
-  input('end','2026-06-29');assert.equal(rateInput(),'');assert.match(rateNote(),/Дата окончания изменилась/);
-  // 5. Отказ сети, недостоверные дата/курс, затем повтор запроса.
-  input('rate','90');pending=requestRate();r=rateRequests.at(-1);
-  r.reject(Error('Синтетический отказ ЦБ'));await pending;
-  assert.equal(rateInput(),'');assert.match(rateNote(),/отказ ЦБ.*Курс не задан/);assert.equal(get('cbr').disabled,false);
-  for(const [value,requested,published] of [['99','2026-06-28','2026-06-28'],['99','2026-06-29','2026-06-30'],['0','2026-06-29','2026-06-29'],['99','2026-06-29','2026-02-31'],['9999999999','2026-06-29','2026-06-29'],[99,'2026-06-29','2026-06-29']]){
-    pending=requestRate();rateRequests.at(-1).resolve(quote(value,requested,published));await pending;
-    assert.equal(rateInput(),'');assert.match(rateNote(),/Курс не задан/);assert.equal(get('submit').disabled,false);
-  }
-  pending=requestRate();rateRequests.at(-1).resolve(quote('103','2026-06-29'));await pending;
-  await calculate();checkRate('103','2026-06-29',/ЦБ от 29\.06\.2026 на 29\.06\.2026/);
-  // 6. Несогласованный ответ расчёта не получает отметку ЦБ/скачивание.
-  badCalcResponse=true;await calculate();badCalcResponse=false;
-  assert.match(get('status').textContent,/Параметры ответа расчёта не совпадают/);assert.equal(act(),undefined);
-  await calculate();checkRate('103','2026-06-29',/ЦБ от 29\.06\.2026 на 29\.06\.2026/);
-  // 7. Поздний каталог в новом экземпляре: пользователь до ответа выбрал май и получил курс.
-  for(const id of ['start','end','rate','vat'])get(id).value='';
-  let deliverCatalog;
-  delayedCatalog=new Promise(resolve=>{deliverCatalog=resolve});
-  const fresh=vm.createContext({document,fetch,console});
-  vm.runInContext(source,fresh);
-  const init=vm.runInContext('init()',fresh), before=calcRequests.length;
-  input('start','2026-05-01');input('end','2026-05-31');input('vat','20');
-  pending=requestRate();rateRequests.at(-1).resolve(quote('98.5','2026-05-31','2026-05-29'));await pending;
-  deliverCatalog(response({demo:true,clients:catalog}));await init;delayedCatalog=null;
-  assert.equal(calcRequests.length,before);assert.equal(get('start').value,'2026-05-01');
-  assert.equal(get('end').value,'2026-05-31');assert.equal(rateInput(),'98.5');
-  await calculate();checkRate('98.5','2026-05-31',/ЦБ от 29\.05\.2026 на 31\.05\.2026/);
-  console.log('PASS: курс USD — задержка ЦБ, ручная отмена, смена даты, гонки ответов, отказ/неверная котировка, несовпадение результата, поздний каталог (7 групп).');
-}
-async function liveRates(){
-  liveCatalog=true;
-  for(const id of ['start','end','rate','vat'])get(id).value='';
-  const live=vm.createContext({document,fetch,console,URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){}});
-  vm.runInContext(source,live);
-  // A quote started before the mode is known must not contaminate live, even
-  // if the catalog and the quote return out of order. Existing demo behavior
-  // before catalog initialization is tested separately by rates() above.
-  let deliverCatalog;
-  delayedCatalog=new Promise(resolve=>{deliverCatalog=resolve});
-  const init=vm.runInContext('init()',live);
-  input('start','2026-06-01');input('end','2026-06-30');input('vat','20');
-  const pending=requestRate(), preinit=rateRequests.at(-1), before=calcRequests.length;
-  await calculate();assert.equal(calcRequests.length,before);
-  deliverCatalog(response({demo:false,clients:catalog}));await init;delayedCatalog=null;
-  preinit.resolve(quote('777','2026-06-30'));await pending;
-  assert.equal(get('rate').readOnly,true);assert.equal(get('cbr').hidden,true);
-  assert.equal(get('cbr').disabled,true);assert.equal(rateInput(),'');
-  assert.match(rateNote(),/автоматически.*дату окончания/);
-  // Select USD payer via the real selection state, simulate even tampered
-  // read-only value; server still receives null and supplies authoritative data.
-  await vm.runInContext('selected=new Set(["DOC"]);list()',live);
-  get('rate').value='777';
-  const oldQuoteCount=rateRequests.length;
-  await requestRate();assert.equal(rateRequests.length,oldQuoteCount);
-  await calculate();assert.equal(calcRequests.at(-1).usd_rate,null);
-  assert.equal(calcRequests.at(-1).end,'2026-06-30');
-  assert.equal(rateInput(),'99.125000');
-  assert.match(rateNote(),/Банк России · на 30\.06\.2026 · действует с 26\.06\.2026/);
-  assert.match(output.innerHTML,/Банк России · на 30\.06\.2026 · действует с 26\.06\.2026/);
+  const source=`Банк России · на ${end.split('-').reverse().join('.')} · действует с ${published.split('-').reverse().join('.')}`;
+  assert.ok(rateNote().includes(source));
+  assert.ok(output.innerHTML.includes(source));
   assert.ok(act());
-  input('rate','888');assert.equal(rateInput(),'99.125000');
-  // Change end date while a live request is outstanding; stale result has no
-  // rate or downloadable document, then next calculation uses new date.
-  waitLiveCalc=true;
-  const stale=calculate();assert.equal(get('submit').disabled,true);
-  input('end','2026-06-29');assert.equal(rateInput(),'');assert.equal(act(),undefined);
-  deliverLiveCalc();await stale;waitLiveCalc=false;
+}
+function noRate(){
   assert.equal(rateInput(),'');assert.equal(act(),undefined);
-  await calculate();assert.equal(calcRequests.at(-1).usd_rate,null);
-  assert.equal(calcRequests.at(-1).end,'2026-06-29');
-  assert.match(rateNote(),/29\.06\.2026/);assert.ok(act());
-  // Bad authoritative response fails closed, no download controls. Check
-  // date, currency, rate, source, unexpected null and missing metadata.
+  assert.doesNotMatch(rateNote(),/учебный курс|вручную|USD 90 ₽/);
+}
+async function autoRates(ctx,mode){
+  await vm.runInContext('selected=new Set(["DOC"]);list()',ctx);
+  assert.equal(get('rate').readOnly,true);
+  // Even programmatic tampering of readonly field does not supply a rate.
+  get('rate').value='777';await calculate();checkRate('99.125000','2026-06-30','2026-06-26');
+  input('rate','888');assert.equal(rateInput(),'99.125000');
+  // While calculation/CBR is pending, submit is disabled and direct repeat
+  // submission does not send a duplicate. Changing period invalidates response.
+  waitCalc=true;
+  const stale=calculate(), calls=calcRequests.length;
+  assert.equal(get('submit').disabled,true);await calculate();assert.equal(calcRequests.length,calls);
+  input('start','2026-06-02');input('end','2026-06-29');noRate();
+  deliverCalc();await stale;waitCalc=false;noRate();
+  await calculate();checkRate('104.500000','2026-06-29','2026-06-26');
+  assert.equal(calcRequests.at(-1).start,'2026-06-02');
+  // A provider outage gives no old/demo fallback, and retry obtains rate anew.
+  failCalc=true;await calculate();failCalc=false;
+  noRate();assert.match(get('status').textContent,/Не удалось получить официальный курс/);
+  assert.equal(get('submit').disabled,false);
+  await calculate();checkRate('104.500000','2026-06-29','2026-06-26');
+  // Bad authoritative response fails closed, no download controls. Existing
+  // live contract cases retained, plus selected payer and response order.
   for(const mutate of [
     d=>{d.usd_rate_info.requested='2026-06-30'},
     d=>{d.usd_rate_info.published='2026-06-30'},
     d=>{d.usd_rate_info.published='2026-02-31'},
-    d=>{d.usd_rate_info.rate='99.126'},
+    d=>{d.usd_rate_info.rate='104.501'},
     d=>{d.usd_rate_info.source='manual'},
     d=>{d.usd_rate_info=null;d.request.usd_rate=null},
     d=>{delete d.usd_rate_info},
     d=>{d.bills[0].services[0].rate='100'},
     d=>{d.bills[0].services[0].currency='EUR'},
-    d=>{d.request.start='2026-06-02'},
+    d=>{d.request.start='2026-06-01'},
+    d=>{d.request.clients=['XLS']},
+    d=>{d.bills[0].client={code:'XLS',name:'Wrong'};d.bills[0].services[0].currency='RUB';d.request.usd_rate=null;d.usd_rate_info=null},
   ]){
-    liveMutate=mutate;await calculate();liveMutate=null;
-    assert.equal(rateInput(),'');assert.equal(act(),undefined);
-    assert.match(rateNote(),/не подтверждён/);
+    mutateCalc=mutate;await calculate();mutateCalc=null;
+    noRate();assert.match(rateNote(),/не подтверждён/);
   }
-  await calculate();assert.ok(act());
-  // RUB-only metadata null is valid; a fake CBR rate for RUB-only is rejected.
-  await vm.runInContext('selected=new Set(["XLS"]);list()',live);
+  await calculate();checkRate('104.500000','2026-06-29','2026-06-26');
+  await vm.runInContext('selected=new Set(["XLS"]);list()',ctx);
   await calculate();assert.equal(calcRequests.at(-1).usd_rate,null);
   assert.equal(rateInput(),'');assert.match(rateNote(),/нет услуг в USD/);assert.ok(act());
-  liveMutate=d=>{d.request.usd_rate='99';d.usd_rate_info={source:'cbr',rate:'99',requested:d.request.end,published:d.request.end}};
-  await calculate();liveMutate=null;
-  assert.equal(act(),undefined);assert.equal(rateInput(),'');
-  assert.equal(rateRequests.length,oldQuoteCount);
-  console.log('PASS: рабочий режим — официальный курс на конец периода, readonly/null POST, гонки, 10 некорректных ответов, RUB-only, поздний каталог.');
+  mutateCalc=d=>{d.request.usd_rate='99';d.usd_rate_info={source:'cbr',rate:'99',requested:d.request.end,published:d.request.end}};
+  await calculate();mutateCalc=null;noRate();
+  assert.equal(requests.filter(u=>u.startsWith('/api/rate')).length,0);
+  console.log(`PASS: ${mode} — автоматический курс, readonly/null POST, гонки периода, отказ без 90, 12 некорректных ответов, RUB-only.`);
+}
+async function initialDemoFailure(){
+  liveCatalog=false;
+  for(const id of ['start','end','rate','vat'])get(id).value='';
+  const fresh=vm.createContext({document,fetch,console,URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){}});
+  vm.runInContext(source,fresh);
+  failCalc=true;
+  const before=calcRequests.length;
+  await vm.runInContext('init()',fresh);
+  failCalc=false;
+  assert.equal(calcRequests.length,before+1);
+  assert.equal(calcRequests.at(-1).usd_rate,null);
+  assert.equal(calcRequests.at(-1).end,'2026-06-30');
+  noRate();assert.match(get('status').textContent,/Не удалось получить официальный курс/);
+  assert.equal(get('submit').disabled,false);
+  await calculate();checkRate('99.125000','2026-06-30','2026-06-26');
+}
+async function lateCatalog(mode){
+  liveCatalog=mode==='live';
+  for(const id of ['start','end','rate','vat'])get(id).value='';
+  const fresh=vm.createContext({document,fetch,console,URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){}});
+  vm.runInContext(source,fresh);
+  // Delayed catalog must not overwrite user-selected May by initial June.
+  let deliverCatalog;
+  delayedCatalog=new Promise(resolve=>{deliverCatalog=resolve});
+  const init=vm.runInContext('init()',fresh), before=calcRequests.length;
+  input('start','2026-05-01');input('end','2026-05-31');input('vat','20');
+  get('rate').value='777';await calculate();assert.equal(calcRequests.length,before);
+  deliverCatalog(response({demo:!liveCatalog,clients:catalog}));await init;delayedCatalog=null;
+  assert.equal(calcRequests.length,before);assert.equal(get('start').value,'2026-05-01');
+  assert.equal(get('end').value,'2026-05-31');assert.equal(rateInput(),'');
+  assert.equal(get('rate').readOnly,true);
+  await vm.runInContext('selected=new Set(["DOC"]);list()',fresh);
+  await calculate();checkRate('98.500000','2026-05-31','2026-05-29');
+  return fresh;
 }
 
 (async()=>{
@@ -294,6 +240,17 @@ async function liveRates(){
   await vm.runInContext('selected=new Set(["DOC","XLS"]);submit()',context);
   assert.equal(zip().disabled,false);await download(zip(),'zip');assert.equal(exportCalls.at(-1).format,'zip');
   console.log('PASS: демо DOCX, отсутствующий/неразмеченный шаблон, XLSX, детализация, ZIP и имитация скачивания.');
-  await rates();
-  await liveRates();
+  // Initial demo calculates June automatically with no hard-coded course;
+  // both UI modes now follow identical end-date rate contract.
+  assert.deepEqual(calcRequests[0].clients,catalog.map(c=>c.code));
+  assert.equal(calcRequests[0].start,'2026-06-01');assert.equal(calcRequests[0].end,'2026-06-30');
+  assert.equal(calcRequests[0].vat_percent,'20');assert.equal(calcRequests[0].usd_rate,null);
+  checkRate('99.125000','2026-06-30','2026-06-26');
+  await autoRates(context,'демо');
+  await initialDemoFailure();
+  await lateCatalog('demo');
+  const live=await lateCatalog('live');
+  input('start','2026-06-01');input('end','2026-06-30');
+  await autoRates(live,'рабочий режим');
+  console.log('PASS: первичный отказ ЦБ в демо не подставляет 90; поздний каталог обоих режимов сохраняет выбранный период.');
 })().catch(err=>{console.error(err);process.exitCode=1;});

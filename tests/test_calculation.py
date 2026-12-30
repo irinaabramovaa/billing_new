@@ -176,8 +176,12 @@ class PostgreSQL(TestCase):
         self.assertEqual(b["net"],7650)
 
     def test_missing_rate(self):
-        with self.assertRaises(BillingError):
-            self.bill("C3",usd_rate=None)
+        # Browser/demo now requests the official end-date rate automatically.
+        # A provider failure must still fail closed rather than use a fallback.
+        with patch("billing.engine.usd_on",side_effect=BillingError("synthetic provider failure")) as quote:
+            with self.assertRaisesRegex(BillingError,"официальный курс USD"):
+                self.bill("C3",usd_rate=None)
+        quote.assert_called_once_with(date(2026,6,30))
 
     def test_duplicate_access(self):
         self.p["C3"].rules["ADDR1"] = self.p["C3"].rules["ACCESS"]
