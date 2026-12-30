@@ -1,0 +1,39 @@
+{
+  "A1": {
+    "contract": "Демо 01",
+    "act_format": "docx",
+    "rules": {
+      "ALL": {"kind": "messages", "display": "single", "act_display": "single"}
+    }
+  },
+  "B2": {
+    "contract": "Демо 02",
+    "act_format": "docx",
+    "rules": {
+      "ALL": {"kind": "messages", "display": "tiers", "act_display": "single"}
+    }
+  },
+  "C3": {
+    "contract": "Демо 03",
+    "double_signature": true,
+    "rules": {
+      "VVL": {"kind": "messages"},
+      "BSM": {"kind": "messages", "smi": ["BSM"]},
+      "BTM": {"kind": "messages", "smi": ["BTM"]},
+      "ACCESS": {"kind": "connection", "group": "MQ", "currency": "USD"},
+      "ADDR1": {"kind": "address", "group": "MQ", "gateway": "DEMO001", "currency": "USD"},
+      "MVL1": {"kind": "symbols", "group": "MQ", "gateway": "DEMO001", "currency": "USD", "unit":"MCM"},
+      "ADDR2": {"kind": "address", "group": "MQ", "gateway": "DEMO002", "currency": "USD"},
+      "MVL2": {"kind": "symbols", "group": "MQ", "gateway": "DEMO002", "currency": "USD", "unit":"MCM"}
+    }
+  },
+  "D4": {
+    "contract": "Демо 04",
+    "calculator": "tiered",
+    "rules": {
+      "VVL": {"kind": "messages"},
+      "BAG": {"kind": "messages", "smi": ["BSM", "BTM"], "display": "tiers", "act_display":"single"},
+      "MONTH": {"kind": "fixed", "calculator": "fixed", "act_section": "vvl"}
+    }
+  }
+}

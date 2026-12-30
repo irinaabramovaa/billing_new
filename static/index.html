@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Биллинг · Расчёт услуг</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script defer src="/assets/app.js"></script>
+  <script defer src="/assets/pages.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#087666"/><path fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round" d="M8 21h5m-5-5h10M8 11h16l-4-4m4 4-4 4"/></svg>Биллинг</div>
+    <div class="source" id="mode">Подключение к PostgreSQL…</div>
+  </header>
+  <nav aria-label="Разделы биллинга">
+    <a href="/messages">По сообщениям</a>
+    <a href="/flights">По рейсам</a>
+    <a href="/mixed">Смешанный расчёт</a>
+    <a href="/clients">Клиенты</a>
+  </nav>
+  <main id="messages" hidden>
+    <div class="heading"><h1>Расчёт по сообщениям</h1><span id="period"></span></div>
+    <form id="form">
+      <label>Начало периода<input id="start" type="date" required></label>
+      <label>Конец периода<input id="end" type="date" required></label>
+      <div><div class="row"><label for="rate">Курс USD, ₽</label><button class="link" id="cbr" type="button">Курс ЦБ</button></div><input id="rate" inputmode="decimal" placeholder="Для МВЛ" aria-describedby="rate-note"></div>
+      <label>НДС, %<input id="vat" inputmode="decimal" required placeholder="Ставка"></label>
+      <button id="submit" class="primary" disabled>Рассчитать</button>
+    </form>
+    <p id="rate-note" class="minor" aria-live="polite">Курс не задан. Для услуг в USD запросите курс ЦБ или введите вручную.</p>
+    <div id="status" role="status" hidden></div>
+    <div class="layout">
+      <aside class="card">
+        <div class="asidehead"><h2>Клиенты</h2><button id="all" type="button" class="link">Выбрать всех</button></div>
+        <input type="search" id="search" aria-label="Поиск клиентов" placeholder="Название или код">
+        <div id="clients"></div>
+        <div id="count"></div>
+      </aside>
+      <div id="output" aria-live="polite">
+        <div class="empty card">Выберите клиентов и нажмите «Рассчитать».</div>
+      </div>
+    </div>
+  </main>
+  <main id="flights" hidden>
+    <h1>Расчёт по рейсам</h1>
+    <section class="card pending">
+      <h2>Данные по рейсам не подключены</h2>
+      <p>Для начислений нужны статистика рейсов и правила тарификации. В этом разделе расчёт пока недоступен.</p>
+      <a href="/messages">Перейти к расчёту по сообщениям</a>
+    </section>
+  </main>
+  <main id="mixed" hidden>
+    <h1>Смешанный расчёт</h1>
+    <section class="card pending">
+      <h2>Сообщения и рейсы</h2>
+      <p>Для совместного расчёта нужны данные по рейсам и правила объединения начислений. Пока доступен расчёт услуг по сообщениям.</p>
+      <a href="/messages">Перейти к расчёту по сообщениям</a>
+    </section>
+  </main>
+  <main id="clients-page" hidden>
+    <div class="heading"><h1>Клиенты и услуги</h1><span class="tag">Только просмотр</span></div>
+    <div class="layout directory">
+      <aside class="card">
+        <div class="asidehead"><h2>Клиенты</h2><small id="directory-count"></small></div>
+        <input id="directory-search" type="search" placeholder="Клиент, услуга, методика" aria-label="Поиск по клиентам, услугам и методикам">
+        <div id="directory-list"></div>
+      </aside>
+      <section id="directory-detail" class="card" aria-live="polite">
+        <p class="empty">Загружаем справочник…</p>
+      </section>
+    </div>
+  </main>
+  <noscript>Для расчёта включите JavaScript.</noscript>
+</body>
+</html>
