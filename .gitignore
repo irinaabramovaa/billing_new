@@ -1,0 +1,24 @@
+.venv/
+__pycache__/
+.pg-*/
+out/
+.env
+profiles.local.json
+*.log
+templates/clients/
+
+# Customer documents and local act templates are never committed.
+*.docx
+*.docm
+*.xlsx
+!templates/invoice.xlsx
+*.xlsm
+*.pdf
+*.zip
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+.ssh/
+.billing_git_access/
