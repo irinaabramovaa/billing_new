@@ -122,6 +122,7 @@ class ApiGuard:
             await reject(500, "internal", "Не удалось выполнить операцию. Обратитесь к администратору.")
         finally:
             if op:
+                op.close_resources()
                 if op.reason == "ok" and status is not None and status >= 400:
                     op.reason = "http_error"
                 logger.info("request_id=%s calculation_id=%s operation=%s status=%s reason=%s "

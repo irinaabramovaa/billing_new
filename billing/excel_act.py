@@ -10,6 +10,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.page import PageMargins
 
 from .excel import literal, CASH, INTEGER
+from .excel_writer import save_workbook
 from .pricing import BillingError
 from .word import W, paragraph_text, read_template, template_document
 
@@ -138,5 +139,5 @@ def excel_act(bill, params, demo=False, *, template=None):
         raise BillingError("В клиентском шаблоне не найден заголовок приложения.")
     ws.print_area=f"A1:L{row-1}"
     output=BytesIO()
-    wb.save(output)
+    save_workbook(wb, output)
     return output.getvalue()

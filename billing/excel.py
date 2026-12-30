@@ -7,6 +7,8 @@ from openpyxl import load_workbook
 from copy import copy
 
 from .excel_pivot import refresh_pivot
+from .excel_writer import save_workbook
+from .operations import checkpoint
 from .pricing import BillingError, ZERO
 from .report_data import statistics, STAT_HEADERS, mvl_messages
 from .repository import ROOT
@@ -24,23 +26,28 @@ def literal(cell, value):
 def serialize(book, values):
     """Пишем вместе с формулами проверенные результаты для просмотра без пересчёта."""
     source, output = BytesIO(), BytesIO()
-    book.save(source)
+    save_workbook(book, source)
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     with ZipFile(source) as src, ZipFile(output, "w", ZIP_DEFLATED) as dst:
         for name in src.namelist():
-            content = src.read(name)
-            if name in values:
-                root = ET.fromstring(content)
-                cache = values[name]
-                for formula in root.iter(ns+"f"):
-                    c = formula.getparent()
-                    value = cache[c.get("r")]
-                    node = c.find(ns+"v")
-                    if node is None:
-                        node = ET.SubElement(c, ns+"v")
-                    node.text = str(value)
-                content = ET.tostring(root, encoding="utf-8")
-            dst.writestr(name, content)
+            checkpoint()
+            if name not in values:
+                # Не разворачиваем XML больших листов целиком только ради копирования.
+                with src.open(name) as part, dst.open(name, "w") as target:
+                    while chunk := part.read(64 * 1024):
+                        checkpoint()
+                        target.write(chunk)
+                continue
+            root = ET.fromstring(src.read(name))
+            cache = values[name]
+            for formula in root.iter(ns+"f"):
+                c = formula.getparent()
+                value = cache[c.get("r")]
+                node = c.find(ns+"v")
+                if node is None:
+                    node = ET.SubElement(c, ns+"v")
+                node.text = str(value)
+            dst.writestr(name, ET.tostring(root, encoding="utf-8"))
     return output.getvalue()
 
 

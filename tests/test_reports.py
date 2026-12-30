@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
+from fastapi.encoders import jsonable_encoder
 from lxml import etree as ET
 from openpyxl import load_workbook
 
@@ -157,7 +158,8 @@ class Reports(TestCase):
     def test_snapshot_and_cross_client_errors(self):
         cache=Snapshots(limit=1)
         token=cache.put(self.result)
-        self.assertIs(cache.get(token),self.result)
+        self.assertIsNot(cache.get(token),self.result)
+        self.assertEqual(jsonable_encoder(cache.get(token)), jsonable_encoder(self.result))
         cache.put(self.result)
         with self.assertRaises(BillingError):
             cache.get(token)

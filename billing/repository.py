@@ -10,6 +10,9 @@ from .operations import checkpoint, remaining_ms
 from .payers import payer_aliases, resolve_payers, reconcile_details
 
 ROOT = Path(__file__).resolve().parents[1]
+# Лимит групп и строк дополнительных листов на один расчёт, не исходных сообщений.
+MAX_DETAIL_ROWS = 50_000
+DETAIL_LIMIT_ERROR = "Слишком много строк детализации. Сократите период или число клиентов."
 TRAFFIC = (ROOT / "sql/traffic.sql").read_text(encoding="utf-8")
 SERVICES = (ROOT / "sql/services.sql").read_text(encoding="utf-8")
 TRAFFIC_BATCH = (ROOT / "sql/traffic_batch.sql").read_text(encoding="utf-8")
@@ -180,7 +183,9 @@ def load_traffic_batch(cur, codes, start, end, *, scope):
             owners[label] = code
     if owners:
         cur.execute(TRAFFIC_BATCH, dict(payer_labels=list(owners), payer_codes=list(owners.values()),
-                                       start=start, end=end))
+                                       start=start, end=end, row_limit=MAX_DETAIL_ROWS+1))
+        if cur.rowcount > MAX_DETAIL_ROWS:
+            raise BillingError(DETAIL_LIMIT_ERROR)
         for i, row in enumerate(cur):
             if i % 1024 == 0:
                 checkpoint()
@@ -195,7 +200,7 @@ def load_traffic_batch(cur, codes, start, end, *, scope):
     return result
 
 
-def load_extra(cur, code, start, end, *, demo):
+def load_extra(cur, code, start, end, *, demo, max_rows=None):
     """Отдельная выборка только для детализации. Не входит в тарификацию."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", code):
         raise BillingError("Недопустимый код для клиентского SQL.")
@@ -206,11 +211,26 @@ def load_extra(cur, code, start, end, *, demo):
     query = sql.read_text(encoding="utf-8-sig")
     if not all(token in query for token in ("%(code)s","%(start)s","%(end)s")):
         raise BillingError("Для двойной подписи задайте код клиента и обе границы периода.")
-    cur.execute(query, dict(code=code,start=start,end=end))
-    headers = [field.name for field in cur.description]
-    if len(set(headers)) != len(headers):
-        raise BillingError("Повторяются заголовки в запросе двойной подписи.")
-    return dict(headers=headers, rows=[tuple(r[h] for h in headers) for r in cur])
+    # Серверный курсор: ограничиваем даже произвольную дополнительную выборку,
+    # не переписывая её SELECT/ORDER BY и не получая весь ответ в libpq.
+    cap = MAX_DETAIL_ROWS if max_rows is None else min(max_rows, MAX_DETAIL_ROWS)
+    rows = []
+    with cur.connection.cursor(name="billing_extra", cursor_factory=_Cursor) as detail:
+        detail.execute(query, dict(code=code, start=start, end=end))
+        headers = None
+        while True:
+            checkpoint()
+            chunk = detail.fetchmany(min(1024, cap - len(rows) + 1))
+            if headers is None:
+                headers = [field.name for field in detail.description]
+                if len(set(headers)) != len(headers):
+                    raise BillingError("Повторяются заголовки в запросе двойной подписи.")
+            if len(rows) + len(chunk) > cap:
+                raise BillingError(DETAIL_LIMIT_ERROR)
+            if not chunk:
+                break
+            rows.extend(tuple(r[h] for h in headers) for r in chunk)
+    return dict(headers=headers, rows=rows)
 
 
 def save(cur, request, bills):

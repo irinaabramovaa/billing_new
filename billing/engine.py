@@ -105,6 +105,9 @@ def run(dsn, profiles, req, *, persist=False, demo=False):
         services_by_client = db.load_services_batch(cur, selected, req.start, req.end)
         checkpoint()
         traffic_by_client = db.load_traffic_batch(cur, req.clients, req.start, req.end, scope=scope)
+        remaining_rows = db.MAX_DETAIL_ROWS - sum(len(rows) for rows in traffic_by_client.values())
+        if remaining_rows < 0:
+            raise BillingError(db.DETAIL_LIMIT_ERROR)
         for code in req.clients:
             checkpoint()
             try:
@@ -112,7 +115,9 @@ def run(dsn, profiles, req, *, persist=False, demo=False):
                 services, traffic = services_by_client[code], traffic_by_client[code]
                 bill = calculate(client, services, profile, traffic, req)
                 if profile.double_signature:
-                    bill["extra"] = db.load_extra(cur, code, req.start, req.end, demo=demo)
+                    bill["extra"] = db.load_extra(cur, code, req.start, req.end, demo=demo,
+                                                   max_rows=remaining_rows)
+                    remaining_rows -= len(bill["extra"]["rows"])
                 bills.append(bill)
             except BillingError as exc:
                 raise BillingError(f"{code} — {exc}") from exc

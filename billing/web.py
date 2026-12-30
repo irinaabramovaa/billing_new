@@ -1,6 +1,5 @@
 from decimal import Decimal
 from datetime import date
-from io import BytesIO
 from secrets import token_urlsafe
 from typing import Literal
 from zipfile import ZipFile, ZIP_STORED
@@ -9,7 +8,7 @@ import psycopg2
 from fastapi import FastAPI, Request as HttpRequest
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -21,6 +20,7 @@ from .cbr import usd_on
 from .api_guard import ApiGuard
 from .models import MAX_CLIENTS, ClientCode, Request, Strict
 from .operations import Capacity, Expired, checkpoint
+from .export_storage import ExportLimit, ExportResponse, ExportStorage
 from .pricing import BillingError, ProfileError
 from .snapshots import Snapshots, preview
 from .excel import excel
@@ -66,9 +66,10 @@ MIME = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.she
         "zip": "application/zip"}
 
 
-def create_app(dsn, rules, demo, *, capacity=None):
+def create_app(dsn, rules, demo, *, capacity=None, snapshots=None, export_storage=None):
     app = FastAPI(title="Биллинг", docs_url=None, redoc_url=None, openapi_url=None)
-    snapshots = Snapshots()
+    snapshots = Snapshots() if snapshots is None else snapshots
+    export_storage = ExportStorage() if export_storage is None else export_storage
     app.add_middleware(ApiGuard, capacity=capacity or Capacity())
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.mount("/assets", StaticFiles(directory=db.ROOT / "static"))
@@ -156,28 +157,41 @@ def create_app(dsn, rules, demo, *, capacity=None):
                 op.unavailable += 1
         checkpoint()
         token = token_urlsafe(24)
-        public = jsonable_encoder(preview(result, token), custom_encoder={Decimal: str})
-        return result, token, JSONResponse(public)
+        prepared = snapshots.prepare(result, calculation_id=op.request_id, token=token)
+        public = jsonable_encoder(preview(prepared.result, token), custom_encoder={Decimal: str})
+        return prepared, JSONResponse(public)
 
     @app.post("/api/calculate")
     async def calculate(request: HttpRequest, req: Request):
         op = request.state.operation
         op.clients = len(req.clients)
-        result, token, response = await op.run(request, prepare, req, op)
+        prepared, response = await op.run(request, prepare, req, op)
         op.check()
         op.calculation_id = op.request_id
-        snapshots.put(result, calculation_id=op.calculation_id, token=token)
+        snapshots.publish(prepared, check=op.check)
         return response
 
     @app.post("/api/export")
     async def export(request: HttpRequest, req: Download):
         op = request.state.operation
-        snapshot = snapshots.get_snapshot(req.snapshot)
-        op.calculation_id = snapshot.calculation_id or "-"
-        op.clients = len(snapshot.result["bills"]) if req.format == "zip" else 1
-        return await op.run(request, make_download, req, snapshot, op)
+        return await op.run(request, make_download, req, op, discard=lambda response: response.close())
 
-    def make_download(req, snapshot, op):
+    def make_download(req, op):
+        response = None
+        try:
+            with snapshots.borrow(req.snapshot) as snapshot:
+                op.calculation_id = snapshot.calculation_id or "-"
+                op.clients = len(snapshot.result["bills"]) if req.format == "zip" else 1
+                response = render_download(req, snapshot, op)
+            return response
+        except BaseException as exc:
+            if response is not None:
+                response.close()
+            if isinstance(exc, ExportLimit):
+                op.reason = "export_limit"
+            raise
+
+    def render_download(req, snapshot, op):
         result = snapshot.result
         params = result["request"]
 
@@ -200,30 +214,35 @@ def create_app(dsn, rules, demo, *, capacity=None):
                 raise BillingError(f"{code} — не удалось сформировать акт. Проверьте шаблон и журнал сервера.") from exc
 
         extension = req.format
-        if req.format == "zip":
-            stream = BytesIO()
-            used = set()
-            with ZipFile(stream, "w", ZIP_STORED) as archive:
-                for bill in result["bills"]:
-                    checkpoint()
-                    stem = file_stem(bill, params)
-                    if stem.lower() in used:
-                        raise BillingError("Совпали имена файлов клиентов.")
-                    used.add(stem.lower())
-                    archive.writestr(stem+".xlsx", excel(bill, params))
-                    archive.writestr(stem+"_act."+bill["act_format"], act(bill))
-            filename, content = f"Billing_{params['end']}.zip", stream.getvalue()
-        else:
-            bill = by_client(result, req.client)
-            stem = file_stem(bill,params)
-            if req.format == "act":
-                content = act(bill)
-                extension = bill["act_format"]
-                stem += "_act"
+        artifact = export_storage.create()
+        try:
+            if req.format == "zip":
+                used = set()
+                with ZipFile(artifact, "w", ZIP_STORED) as archive:
+                    for bill in result["bills"]:
+                        checkpoint()
+                        stem = file_stem(bill, params)
+                        if stem.lower() in used:
+                            raise BillingError("Совпали имена файлов клиентов.")
+                        used.add(stem.lower())
+                        archive.writestr(stem+".xlsx", export_storage.check_member(excel(bill, params)))
+                        archive.writestr(stem+"_act."+bill["act_format"], export_storage.check_member(act(bill)))
+                filename = f"Billing_{params['end']}.zip"
             else:
-                content = excel(bill, params)
-            filename = stem+"."+extension
-        return Response(content, media_type=MIME[extension],
-                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+                bill = by_client(result, req.client)
+                stem = file_stem(bill, params)
+                if req.format == "act":
+                    content = act(bill)
+                    extension = bill["act_format"]
+                    stem += "_act"
+                else:
+                    content = excel(bill, params)
+                artifact.write(export_storage.check_member(content))
+                filename = stem+"."+extension
+            return ExportResponse(artifact.finish(), op, media_type=MIME[extension], filename=filename)
+        except BaseException:
+            if not artifact.close() and op.reason == "ok":
+                op.reason = "cleanup_error"
+            raise
 
     return app
