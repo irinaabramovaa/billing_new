@@ -94,7 +94,7 @@ def calculate(client, services, profile, traffic, req):
 
 
 def _official_rate(req, profiles, services_by_client):
-    """Только для рабочего расчёта: один курс на конечную дату периода."""
+    """Автоматический расчёт: один курс на конечную дату периода."""
     needs_usd = any(
         code in profiles[client].rules and profiles[client].rules[code].currency == "USD"
         for client, services in services_by_client.items() for code in services
@@ -140,6 +140,7 @@ def _official_rate(req, profiles, services_by_client):
 def run(dsn, profiles, req, *, persist=False, demo=False):
     bills = []
     rate_info = None
+    official = not demo or req.usd_rate is None
     if any(code not in profiles for code in req.clients):
         raise ProfileError("Для выбранного клиента нет профиля расчёта.")
     with db.transaction(dsn, write=persist) as cur:
@@ -151,7 +152,7 @@ def run(dsn, profiles, req, *, persist=False, demo=False):
         selected = {code: catalog[code] for code in req.clients}
         checkpoint()
         services_by_client = db.load_services_batch(cur, selected, req.start, req.end)
-        if not demo:
+        if official:
             req, rate_info = _official_rate(req, profiles, services_by_client)
         checkpoint()
         traffic_by_client = db.load_traffic_batch(cur, req.clients, req.start, req.end, scope=scope)
@@ -176,6 +177,6 @@ def run(dsn, profiles, req, *, persist=False, demo=False):
         run_id = db.save(cur, req, bills) if persist else None
     result = dict(run_id=run_id, request=req.model_dump(), bills=bills, payer_diagnostics=scope.diagnostics,
                   **{k: sum(b[k] for b in bills) for k in ("net", "vat", "total")})
-    if not demo:
+    if official:
         result["usd_rate_info"] = rate_info
     return result

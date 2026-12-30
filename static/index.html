@@ -24,11 +24,11 @@
     <form id="form">
       <label>Начало периода<input id="start" type="date" required></label>
       <label>Конец периода<input id="end" type="date" required></label>
-      <div><div class="row"><label for="rate">Курс USD, ₽</label><button class="link" id="cbr" type="button">Курс ЦБ</button></div><input id="rate" inputmode="decimal" placeholder="Для услуг в USD" aria-describedby="rate-note"></div>
+      <label>Курс USD, ₽<input id="rate" readonly placeholder="Автоматически" aria-describedby="rate-note"></label>
       <label>НДС, %<input id="vat" inputmode="decimal" required placeholder="Ставка"></label>
       <button id="submit" class="primary" disabled>Рассчитать</button>
     </form>
-    <p id="rate-note" class="minor" aria-live="polite">Для услуг в USD источник курса определяется режимом расчёта.</p>
+    <p id="rate-note" class="minor" aria-live="polite">Для услуг в USD курс Банка России определяется автоматически на дату окончания периода.</p>
     <div id="status" role="status" hidden></div>
     <div class="layout">
       <aside class="card">

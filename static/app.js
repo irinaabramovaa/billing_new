@@ -8,40 +8,25 @@ const dt = v => v.split("-").reverse().join(".");
 const decimal = id => $(id).value.trim().replace(",",".");
 let catalog=[], result=null, selected=new Set(), active="", busy=false, demo=false, revision=0;
 let modeKnown=false;
-let quote=null, pendingQuote=null;
-const liveMode = () => modeKnown && !demo;
-let rateDay=null, demoRate=false, rateWarning="", resultRateSource="";
+let quote=null, rateWarning="", resultRateSource="";
 
 function status(text="") {
   $("status").hidden=!text;
   $("status").textContent=text;
 }
 function rateSource() {
-  if (liveMode() && quote) return `Банк России · на ${dt(quote.requested)} · действует с ${dt(quote.published)}`;
-  if (quote) return `ЦБ от ${dt(quote.published)} на ${dt(quote.requested)}`;
-  return demoRate ? "учебный курс" : "введён вручную";
+  return quote ? `Банк России · на ${dt(quote.requested)} · действует с ${dt(quote.published)}` : "";
 }
 function showRate() {
-  if (liveMode()) {
-    // В рабочем режиме поле показывает только подтверждённый ответ сервера.
-    $("rate").value=quote?.rate || "";
-    $("rate-note").textContent=quote ? `USD ${quote.rate} ₽ · ${rateSource()}`
-      : rateWarning || (busy ? "Если есть услуги в USD, сервер определяет курс Банка России на дату окончания периода…"
-        : "Для услуг в USD курс Банка России определяется автоматически на дату окончания периода.");
-    return;
-  }
-  const rate=decimal("rate");
-  $("rate-note").textContent=pendingQuote
-    ? `Запрашиваем курс ЦБ на ${dt(pendingQuote.day)}. Расчёт приостановлен.`
-    : rate ? `USD ${rate} ₽ · ${rateSource()}` + (!quote && rateDay ? ` · на ${dt(rateDay)}` : "")
-    : rateWarning || "Курс не задан. Для услуг в USD запросите курс ЦБ или введите вручную.";
+  // Оба режима показывают только подтверждённый ответ сервера.
+  $("rate").value=quote?.rate || "";
+  $("rate-note").textContent=quote ? `USD ${quote.rate} ₽ · ${rateSource()}`
+    : rateWarning || (busy ? "Если есть услуги в USD, сервер определяет курс Банка России на дату окончания периода…"
+      : "Для услуг в USD курс Банка России определяется автоматически на дату окончания периода.");
 }
 function clearRate() {
   $("rate").value="";
   quote=null;
-  pendingQuote=null;
-  rateDay=null;
-  demoRate=false;
 }
 function validQuoteDate(value) {
   return typeof value==="string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value))
@@ -56,7 +41,7 @@ function sameQuoteRate(a,b) {
   const normalized = value => value.replace(/^0+(?=\d)/, "").replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
   return validQuoteRate(a) && validQuoteRate(b) && normalized(a)===normalized(b);
 }
-function acceptLiveRate(data, end) {
+function acceptRate(data, end) {
   const actual=data.request.usd_rate, info=data.usd_rate_info;
   if (!Array.isArray(data.bills) || !data.bills.length || data.bills.some(bill=>!Array.isArray(bill?.services)
       || bill.services.some(service=>!["RUB","USD"].includes(service?.currency))))
@@ -73,7 +58,6 @@ function acceptLiveRate(data, end) {
     throw Error("Сервер не подтвердил курс Банка России на дату окончания периода. Выполните расчёт повторно.");
   }
   quote={...info,rate:actual};
-  rateDay=end;
   rateWarning="";
   resultRateSource=rateSource();
 }
@@ -88,17 +72,14 @@ function reset(message="") {
   revision++;
   result=null;
   resultRateSource="";
-  if (liveMode()) {clearRate();rateWarning="";}
+  clearRate();rateWarning="";
   showRate();
-  status(pendingQuote ? `Запрашиваем курс USD у Банка России на ${dt(pendingQuote.day)}…` : message);
+  status(message);
   $("period").textContent="";
-  $("output").innerHTML=pendingQuote
-    ? '<div class="empty card">Дождитесь ответа ЦБ или введите курс вручную.</div>'
-    : '<div class="empty card">Параметры изменились. Нажмите «Рассчитать» для обновления.</div>';
+  $("output").innerHTML='<div class="empty card">Параметры изменились. Нажмите «Рассчитать» для обновления.</div>';
 }
 function updateButtons() {
-  $("cbr").disabled=liveMode() || !!pendingQuote;
-  $("submit").disabled=busy || !!pendingQuote || !selected.size;
+  $("submit").disabled=!modeKnown || busy || !selected.size;
   $("submit").textContent=busy?"Расчёт…":"Рассчитать";
   $("all").textContent=selected.size && selected.size===catalog.filter(c=>c.configured).length?"Снять выбор":"Выбрать всех";
   $("count").textContent=`Выбрано ${selected.size} из ${catalog.length}`;
@@ -290,34 +271,29 @@ function draw() {
 
 async function submit(e) {
   e?.preventDefault();
-  if (!modeKnown || !selected.size || busy || pendingQuote) return;
+  if (!modeKnown || !selected.size || busy) return;
   reset();
   const rev=revision;
   const start=$("start").value,end=$("end").value;
   if (!start || !end || start>end || start.slice(0,7)!==end.slice(0,7)) return status("Укажите период в пределах одного календарного месяца.");
-  // Не выдаём ранее выбранный курс за котировку на новую дату.
-  if (!liveMode() && decimal("rate") && (rateDay!==end || (quote && Number(quote.rate)!==Number(decimal("rate")))
-      || (demoRate && decimal("rate")!=="90"))) {
-    clearRate();
-    rateWarning="Проверьте курс на дату окончания периода. Запросите курс заново или введите вручную.";
-    return reset(rateWarning);
-  }
-  const params={start,end,clients:[...selected],usd_rate:liveMode()?null:decimal("rate")||null,vat_percent:decimal("vat")};
-  const submittedRateSource=params.usd_rate ? rateSource() + (!quote ? ` на ${dt(end)}` : "") : "";
+  // Курс не вводится пользователем и не наследуется от предыдущего расчёта.
+  const params={start,end,clients:[...selected],usd_rate:null,vat_percent:decimal("vat")};
   busy=true;
   updateButtons();
-  if (liveMode()) showRate();
+  showRate();
   $("output").innerHTML='<div class="empty card">Получаем данные из PostgreSQL…</div>';
   try {
     const data=await request("/api/calculate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)});
     if (rev!==revision) return;
-    // Сверяем ответ с параметрами, для которых зафиксировали источник курса.
     const q=data.request;
-    if (!q || q.start!==start || q.end!==end || (!liveMode() && ((q.usd_rate==null)!==(params.usd_rate==null)
-        || Number(q.usd_rate)!==Number(params.usd_rate))))
+    const sameClients=values=>Array.isArray(values) && values.length===params.clients.length
+      && values.every((code,i)=>code===params.clients[i]);
+    // Не принимаем курс из расчёта с другим периодом или набором клиентов.
+    if (!q || q.start!==start || q.end!==end || !sameClients(q.clients)
+        || !Array.isArray(data.bills) || !sameClients(data.bills.map(bill=>bill?.client?.code)))
       throw Error("Параметры ответа расчёта не совпадают с запросом. Выполните расчёт повторно.");
-    if (liveMode()) {acceptLiveRate(data,end);showRate();}
-    else resultRateSource=submittedRateSource;
+    acceptRate(data,end);
+    showRate();
     result=data;
     draw();
     const last=new Date(Date.UTC(+end.slice(0,4),+end.slice(5,7),0)).getUTCDate();
@@ -325,36 +301,18 @@ async function submit(e) {
       status("Выбрана часть месяца. Фиксированные платежи и минимумы начислены полностью.");
   } catch(err) {
     if (rev===revision) {
-      if (liveMode()) {
-        result=null;resultRateSource="";clearRate();
-        rateWarning="Курс не подтверждён. Повторите расчёт после устранения ошибки.";
-      }
+      result=null;resultRateSource="";clearRate();
+      rateWarning="Курс не подтверждён. Повторите расчёт после устранения ошибки.";
       status(err.message);$("output").innerHTML='<div class="empty card">Расчёт остановлен. Проверьте параметры.</div>';
     }
-  } finally {busy=false;updateButtons();if (liveMode()) showRate();}
+  } finally {busy=false;updateButtons();showRate();}
 }
+$("rate").readOnly=true;
 $("form").onsubmit=submit;
 $("form").oninput=e=>{
-  if (liveMode()) {
-    if (e.target.id==="rate") {showRate();return;}
-    updateButtons();
-    return reset(e.target.id==="end" ? "Дата окончания изменилась. Курс будет определён при новом расчёте." : "");
-  }
-  if (e.target.id==="rate") {
-    pendingQuote=null;
-    quote=null;
-    demoRate=false;
-    rateDay=$("end").value;
-    rateWarning="";
-  } else if (e.target.id==="end" && ((pendingQuote && pendingQuote.day!==$("end").value)
-      || (decimal("rate") && rateDay!==$("end").value))) {
-    clearRate();
-    rateWarning="Дата окончания изменилась. Запросите курс заново или введите вручную.";
-    updateButtons();
-    return reset(rateWarning);
-  }
+  if (e.target.id==="rate") {showRate();return;}
   updateButtons();
-  reset();
+  reset(e.target.id==="end" ? "Дата окончания изменилась. Курс будет определён при новом расчёте." : "");
 };
 $("all").onclick=()=>{
   const ready=catalog.filter(c=>c.configured);
@@ -362,54 +320,15 @@ $("all").onclick=()=>{
   reset();list();
 };
 $("search").oninput=list;
-$("cbr").onclick=async()=>{
-  if (liveMode() || pendingQuote) return;
-  const day=$("end").value;
-  if (!day) return status("Сначала выберите дату окончания периода.");
-  // Курс зависит только от конечной даты. Новый объект различает повторные запросы на тот же день.
-  const current={day};
-  clearRate();
-  pendingQuote=current;
-  rateWarning="";
-  reset();
-  updateButtons();
-  let message;
-  try {
-    const answer=await request("/api/rate?day="+encodeURIComponent(day));
-    if (pendingQuote!==current) return;
-    if (!answer || $("end").value!==day || answer.requested!==day || !validQuoteDate(answer.published)
-        || answer.published>day || !validQuoteRate(answer.rate))
-      throw Error("Проверьте дату и повторите запрос курса ЦБ.");
-    quote=answer;
-    rateDay=day;
-    $("rate").value=answer.rate;
-    message=`Курс ЦБ на ${dt(day)} действует с ${dt(answer.published)}. Нажмите «Рассчитать».`;
-  } catch(err) {
-    if (pendingQuote!==current) return;
-    message=err.message;
-    rateWarning=message + " Курс не задан. Повторите запрос или введите вручную.";
-  }
-  pendingQuote=null;
-  reset(message);
-  updateButtons();
-};
 async function init(){
   try {
     const data=await request("/api/clients");
     catalog=data.clients;demo=data.demo===true;modeKnown=true;
-    $("rate").readOnly=!demo;
-    $("cbr").hidden=!demo;
-    if (liveMode()) {
-      // Пока каталог загружался, могли успеть ввести курс или запросить котировку.
-      // Live не наследует их и не принимает запоздалый ответ preview.
-      reset();
-    }
     $("mode").textContent=demo?"Демо · Тестовые данные":"PostgreSQL · Только чтение";
     const autoDemo=demo && revision===0;
     if(autoDemo){
       $("start").value="2026-06-01";$("end").value="2026-06-30";
-      $("rate").value="90";$("vat").value="20";
-      rateDay=$("end").value;demoRate=true;
+      $("vat").value="20";
     }
     if(demo){
       selected=new Set(catalog.filter(c=>c.configured).map(c=>c.code));active="C3";

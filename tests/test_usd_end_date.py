@@ -253,3 +253,65 @@ class ServerUsd(TestCase):
             self.assertEqual(response.json(),dict(rate='99.125',requested='2026-06-28',published='2026-06-26'))
             provider.assert_called_once()
             self.assertIn('date_req=28/06/2026',str(provider.call_args.args[0]))
+
+    def test_demo_auto_rate_exact_end_date_and_snapshot_detail(self):
+        last, published = date(2026,6,7), date(2026,6,5)
+        demo_store = Snapshots()
+        req = request('C3',end=last.isoformat(),usd_rate=None)
+        with TestClient(create_app(self.dsn,self.rules,True,snapshots=demo_store),base_url='http://localhost') as client, \
+                patch('billing.cbr.urlopen',side_effect=[
+                    BytesIO(xml_quote(published,'921,23456','10')),
+                    BytesIO(xml_quote(published,'99')),
+                ]) as provider:
+            first = client.post('/api/calculate',json=req.model_dump(mode='json'))
+            second = client.post('/api/calculate',json=req.model_dump(mode='json'))
+            self.assertEqual((first.status_code,second.status_code),(200,200))
+            self.assertEqual(provider.call_count,2)
+            for call in provider.call_args_list:
+                self.assertIn('date_req=07/06/2026',str(call.args[0]))
+            for response, rate, net, total in ((first,'92.123456','53758.64','64510.37'),
+                                                (second,'99','57025','68430')):
+                data = response.json()
+                token = data['snapshot']
+                self.assertEqual(data['usd_rate_info'],dict(source='cbr',rate=rate,
+                    requested='2026-06-07',published='2026-06-05'))
+                self.assertEqual(D(data['request']['usd_rate']),D(rate))
+                self.assertEqual(D(data['net']),D(net))
+                self.assertEqual(D(data['total']),D(total))
+                with demo_store.borrow(token) as frozen:
+                    self.assertEqual(frozen.result['usd_rate_info']['published'],published)
+                    self.assertEqual(frozen.result['request']['usd_rate'],D(rate))
+                # Both snapshots exported after rate changed; no re-query.
+                detail = client.post('/api/export',json=dict(snapshot=token,client='C3',format='xlsx'))
+                self.assertEqual(detail.status_code,200)
+                book = load_workbook(BytesIO(detail.content),data_only=True)
+                self.assertIn('07.06.2026',book['справочное']['A1'].value)
+                self.assertEqual(D(str(book['справочное']['B1'].value)),D(rate))
+                doc = client.post('/api/export',json=dict(snapshot=token,client='C3',format='act'))
+                self.assertEqual(doc.status_code,200)
+            self.assertEqual(provider.call_count,2)
+
+    def test_demo_auto_provider_failure_never_falls_back_to_90_or_token(self):
+        store = Snapshots()
+        req = request('C3',usd_rate=None).model_dump(mode='json')
+        with TestClient(create_app(self.dsn,self.rules,True,snapshots=store),base_url='http://localhost') as client, \
+                patch('billing.cbr.urlopen',side_effect=OSError('synthetic outage')) as provider:
+            failed = client.post('/api/calculate',json=req)
+            self.assertEqual(failed.status_code,422)
+            self.assertNotIn('snapshot',failed.json())
+            self.assertNotIn('вручную',failed.json()['error'].lower())
+            self.assertEqual(store.used_bytes,0)
+            self.assertFalse(store.items)
+            provider.assert_called_once()
+
+    def test_demo_auto_rub_only_does_not_call_official_provider(self):
+        store = Snapshots()
+        with TestClient(create_app(self.dsn,self.rules,True,snapshots=store),base_url='http://localhost') as client, \
+                patch('billing.engine.usd_on',side_effect=AssertionError('unexpected quote')) as quote:
+            resp = client.post('/api/calculate',json=request('A1','B2',usd_rate=None).model_dump(mode='json'))
+            self.assertEqual(resp.status_code,200)
+            data = resp.json()
+            self.assertIsNone(data['usd_rate_info'])
+            self.assertIsNone(data['request']['usd_rate'])
+            self.assertEqual(D(data['total']),33288)
+            quote.assert_not_called()
