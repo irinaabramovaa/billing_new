@@ -8,6 +8,7 @@ from zipfile import ZipFile, BadZipFile
 from lxml import etree as ET
 
 from .pricing import BillingError, ZERO
+from .money_words import amount_words
 from .report_data import act_data
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -212,6 +213,7 @@ def render_fields(bill, params):
         act_date_long=f"«{end.day:02d}» {MONTHS[end.month-1]} {end.year} г.",
         total_rub=total[0], total_kop=total[1], vat_percent=vat.replace(".",","),
         total_amount=number(bill["net"]), total_amount_nds=number(bill["total"]),
+        total_amount_words=amount_words(bill["total"]),
         vat_amount=number(bill["vat"]), vvl_amount_nds=number(data["vvl_gross"]),
         vvl_source_count=number(sum(row["count"] or 0 for row in data["vvl"]),0),
         vvl_amount=number(sum((row["net"] for row in data["vvl"]), ZERO)),
