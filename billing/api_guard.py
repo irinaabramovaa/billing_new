@@ -13,7 +13,7 @@ logger = logging.getLogger("uvicorn.error.billing")
 BODY_LIMIT = 16 * 1024
 READ_SECONDS = 5
 ROUTES = {"/api/calculate": "calculate", "/api/export": "export", "/api/rate": "rate",
-          "/api/clients": "catalog", "/api/directory": "catalog"}
+          "/api/statistics": "statistics", "/api/clients": "catalog", "/api/directory": "catalog"}
 
 
 class Rejected(Exception):

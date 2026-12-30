@@ -10,7 +10,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import repository as db
@@ -22,7 +22,7 @@ from .models import MAX_CLIENTS, ClientCode, Request, Strict
 from .operations import Capacity, Expired, checkpoint
 from .export_storage import ExportLimit, ExportResponse, ExportStorage
 from .pricing import BillingError, ProfileError
-from .snapshots import Snapshots, preview
+from .snapshots import Snapshots, preview, statistics_page
 from .excel import excel
 from .excel_act import check_excel_layout, excel_act
 from .word import read_template, template_document, word
@@ -39,6 +39,14 @@ class Download(Strict):
         if self.format != "zip" and not self.client:
             raise ValueError("Для отдельного документа требуется код клиента.")
         return self
+
+
+class Statistics(Strict):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+    snapshot: str = Field(strict=True, min_length=32, max_length=32, pattern=r"^[a-zA-Z0-9_-]+$")
+    client: ClientCode = Field(strict=True)
+    page: int = Field(strict=True, ge=1)
+    page_size: int = Field(default=100, strict=True, ge=1, le=200)
 
 
 def build_act(bill, params, demo, *, template=None):
@@ -87,6 +95,8 @@ def create_app(dsn, rules, demo, *, capacity=None, snapshots=None, export_storag
         op.reason = "validation"
         if op.name == "export":
             return JSONResponse({"error": "Проверьте код клиента, формат и идентификатор расчёта."}, 422)
+        if op.name == "statistics":
+            return JSONResponse({"error": "Проверьте код клиента, идентификатор расчёта и номер страницы статистики."}, 422)
         if op.name == "rate":
             return JSONResponse({"error": "Проверьте дату запроса курса."}, 422)
         if any("clients" in error["loc"] for error in exc.errors()):
@@ -170,6 +180,22 @@ def create_app(dsn, rules, demo, *, capacity=None, snapshots=None, export_storag
         op.calculation_id = op.request_id
         snapshots.publish(prepared, check=op.check)
         return response
+
+    def load_statistics(req, op):
+        with snapshots.borrow(req.snapshot) as snapshot:
+            op.calculation_id = snapshot.calculation_id or "-"
+            op.clients = 1
+            bill = by_client(snapshot.result, req.client)
+            checkpoint()
+            page = statistics_page(bill, req.page, req.page_size)
+            response = JSONResponse(jsonable_encoder(page, custom_encoder={Decimal: str}))
+            checkpoint()
+            return response
+
+    @app.post("/api/statistics")
+    async def statistics(request: HttpRequest, req: Statistics):
+        op = request.state.operation
+        return await op.run(request, load_statistics, req, op)
 
     @app.post("/api/export")
     async def export(request: HttpRequest, req: Download):

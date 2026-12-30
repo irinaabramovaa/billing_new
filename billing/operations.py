@@ -21,6 +21,7 @@ LIMITS = {
     "export": Limit(40, 2, 120),
     "rate": Limit(12, 1, 10),
     "catalog": Limit(60, 2, 15),
+    "statistics": Limit(120, 2, 15),
 }
 
 
@@ -64,6 +65,10 @@ class Capacity:
 
 
 _current = ContextVar("billing_operation", default=None)
+
+
+def current_operation():
+    return _current.get()
 
 
 def checkpoint():

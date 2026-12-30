@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from billing import engine
 from billing.models import Profile, Request
 from billing.pricing import BillingError
-from billing.snapshots import preview
+from billing.snapshots import Snapshots, preview, statistics_page
 
 START=date(2026,6,1)
 END=date(2026,6,30)
@@ -124,11 +124,15 @@ class RoutingIntegrity(TestCase):
     def test_preview_preserves_source_group_count(self):
         rows=[group(day=date(2026,6,1)),group(day=date(2026,6,1))]
         b=engine.calculate(CLIENT,{'VVL':tariff('VVL'),'BSM':tariff('BSM',first=date(2026,6,10))},profile(**BASE),rows,REQ)
-        pub=preview({'bills':[b]},'id')['bills'][0]
-        self.assertEqual(len(pub['traffic']),1)
-        self.assertEqual(pub['traffic'][0]['source_groups'],2)
+        result=Snapshots().prepare({'bills':[b]}).result
+        pub=preview(result,'id')['bills'][0]
+        self.assertNotIn('traffic',pub)
+        self.assertEqual(pub['traffic_count'],1)
+        daily=statistics_page(result['bills'][0],1,100)['rows']
+        self.assertEqual(len(daily),1)
+        self.assertEqual(daily[0]['source_groups'],2)
         self.assertEqual(pub['excluded'],2)
-        self.assertEqual(pub['traffic'][0]['route_reason'],'before_service_start')
+        self.assertEqual(daily[0]['route_reason'],'before_service_start')
         self.assertEqual(pub['routing_reconciliation']['excluded']['paid'],2000)
 
     def test_symbol_priority_and_units_no_double_count(self):
@@ -178,7 +182,11 @@ class RoutingIntegrity(TestCase):
             response=http.post('/api/calculate',json=params)
             self.assertEqual(response.status_code,200)
             b=response.json()['bills'][0]
-            self.assertEqual(b['traffic'][0]['route_reason'],'before_service_start')
+            self.assertNotIn('traffic',b)
+            self.assertEqual(b['traffic_count'],1)
+            page=http.post('/api/statistics',json=dict(snapshot=response.json()['snapshot'],client='X',page=1))
+            self.assertEqual(page.status_code,200)
+            self.assertEqual(page.json()['rows'][0]['route_reason'],'before_service_start')
             self.assertEqual(b['routing_reconciliation']['excluded']['groups'],1)
             self.assertEqual(b['net'],'0.00')
 

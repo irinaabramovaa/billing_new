@@ -1,18 +1,22 @@
 from contextlib import closing, contextmanager
 from pathlib import Path
+from math import ceil
 import re
+from threading import Event, Lock, Thread
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
 from .pricing import BillingError
-from .operations import checkpoint, remaining_ms
+from .operations import Expired, checkpoint, current_operation, remaining_ms
 from .payers import payer_aliases, resolve_payers, reconcile_details
 
 ROOT = Path(__file__).resolve().parents[1]
 # Лимит групп и строк дополнительных листов на один расчёт, не исходных сообщений.
 MAX_DETAIL_ROWS = 50_000
 DETAIL_LIMIT_ERROR = "Слишком много строк детализации. Сократите период или число клиентов."
+MAX_PAYER_LABELS = 50_000
+PAYER_LIMIT_ERROR = "Слишком много различных меток плательщиков. Сократите период или проверьте источник."
 TRAFFIC = (ROOT / "sql/traffic.sql").read_text(encoding="utf-8")
 SERVICES = (ROOT / "sql/services.sql").read_text(encoding="utf-8")
 TRAFFIC_BATCH = (ROOT / "sql/traffic_batch.sql").read_text(encoding="utf-8")
@@ -20,20 +24,134 @@ SERVICES_BATCH = (ROOT / "sql/services_batch.sql").read_text(encoding="utf-8")
 PAYER_DIAGNOSTICS = (ROOT / "sql/payer_diagnostics.sql").read_text(encoding="utf-8")
 
 
+class _Cancellation:
+    """Cancel only a busy connection, in a separate thread, before it closes."""
+
+    def __init__(self, conn, op):
+        self.conn, self.op = conn, op
+        self.lock = Lock()
+        self.done = Event()
+        self.active = False
+        self.thread = Thread(target=self.watch, daemon=True)
+
+    def watch(self):
+        while not self.done.wait(.05):
+            if self.op.cancelled.is_set() or self.op.remaining <= 0:
+                with self.lock:
+                    if self.active:
+                        try:
+                            self.conn.cancel()
+                        except psycopg2.Error:
+                            # Fall back to the statement timeout. No DSN or SQL in logs.
+                            pass
+
+    @contextmanager
+    def command(self):
+        with self.lock:
+            checkpoint()
+            self.active = True
+        try:
+            yield
+        finally:
+            # Do not let a cancellation race with cleanup or connection close.
+            with self.lock:
+                self.active = False
+
+    def close(self):
+        self.done.set()
+        self.thread.join()
+
+
+class _Connection(psycopg2.extensions.connection):
+    cancellation = None
+
+
 class _Cursor(RealDictCursor):
-    def execute(self, query, vars=None):
+    def _command(self, method, *args):
         checkpoint()
-        return super().execute(query, vars)
+        guard = self.connection.cancellation
+        if guard is None:
+            return method(*args)
+        try:
+            with guard.command():
+                # Ordinary cursor, so this control SQL does not recurse into
+                # this guard or try SET on the named result cursor.
+                with self.connection.cursor() as control:
+                    control.execute("SET LOCAL statement_timeout = %s", (remaining_ms(),))
+                checkpoint()
+                result = method(*args)
+                checkpoint()
+                return result
+        except psycopg2.Error as exc:
+            if exc.pgcode == "57014":
+                raise Expired from None
+            checkpoint()
+            raise
+
+    def execute(self, query, vars=None):
+        return self._command(super().execute, query, vars)
+
+    def executemany(self, query, vars_list):
+        return self._command(super().executemany, query, vars_list)
+
+    def fetchmany(self, size=None):
+        if self.name is not None:
+            return self._command(super().fetchmany, size if size is not None else self.arraysize)
+        return super().fetchmany(size if size is not None else self.arraysize)
+
+    def fetchone(self):
+        if self.name is not None:
+            return self._command(super().fetchone)
+        return super().fetchone()
+
+    def fetchall(self):
+        if self.name is not None:
+            return self._command(super().fetchall)
+        return super().fetchall()
+
+    def __iter__(self):
+        if self.name is None:
+            yield from super().__iter__()
+            return
+        # A named-cursor iterator normally fetches in libpq without going
+        # through fetchmany; route each chunk through the deadline guard.
+        while chunk := self.fetchmany(self.itersize):
+            yield from chunk
+
+    def scroll(self, value, mode='relative'):
+        if self.name is not None:
+            return self._command(super().scroll, value, mode)
+        return super().scroll(value, mode)
 
 
 @contextmanager
 def transaction(dsn, write=False):
-    with closing(psycopg2.connect(dsn, connect_timeout=7, application_name="billing_preview")) as conn:
+    checkpoint()
+    timeout = min(7, ceil(remaining_ms() / 1000))
+    try:
+        conn = psycopg2.connect(dsn, connect_timeout=timeout, application_name="billing_preview",
+                                connection_factory=_Connection)
+    except psycopg2.Error:
+        checkpoint()
+        raise
+    with closing(conn):
+        checkpoint()
         conn.set_session(isolation_level="SERIALIZABLE" if write else "REPEATABLE READ",
                          readonly=not write)
         with conn, conn.cursor(cursor_factory=_Cursor) as cur:
-            cur.execute("SET LOCAL statement_timeout = %s", (remaining_ms(),))
-            yield cur
+            op = current_operation()
+            guard = _Cancellation(conn, op) if op is not None else None
+            if guard is not None:
+                conn.cancellation = guard
+                guard.thread.start()
+            try:
+                cur.execute("SET LOCAL statement_timeout = %s", (remaining_ms(),))
+                yield cur
+                checkpoint()
+            finally:
+                if guard is not None:
+                    guard.close()
+                    conn.cancellation = None
 
 
 def clients(cur):
@@ -143,8 +261,14 @@ def validate_payers(cur, start, end, *, selected=(), aliases=None):
     """One period-wide preflight. All known payer codes, including inactive ones."""
     cur.execute('SELECT code, active FROM billing."Client" ORDER BY code')
     known = {row["code"]: row["active"] for row in cur}
-    cur.execute(PAYER_DIAGNOSTICS, dict(start=start, end=end))
-    return resolve_payers(cur, known, selected, aliases or {}, start, end)
+    # One grand-total row in addition to the distinct raw-label rows. An
+    # extra sentinel row is a hard rejection, before any partial reconciliation.
+    cur.execute(PAYER_DIAGNOSTICS, dict(start=start, end=end, row_limit=MAX_PAYER_LABELS + 2))
+    if cur.rowcount > MAX_PAYER_LABELS + 1:
+        raise BillingError(PAYER_LIMIT_ERROR)
+    scope = resolve_payers(cur, known, selected, aliases or {}, start, end)
+    checkpoint()
+    return scope
 
 
 def load_traffic(cur, code, start, end, *, scope=None):

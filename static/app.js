@@ -4,10 +4,14 @@ const esc = value => String(value ?? "—").replace(/[&<>"']/g, c =>
   ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const num = (v, min=0) => Number(v).toLocaleString("ru-RU", {minimumFractionDigits:min, maximumFractionDigits:6});
 const rub = v => num(v,2)+" ₽";
+const validInteger = v => typeof v==="string" && /^-?\d+$/.test(v);
+const quantity = v => BigInt(v).toLocaleString("ru-RU");
 const dt = v => v.split("-").reverse().join(".");
 const decimal = id => $(id).value.trim().replace(",",".");
 let catalog=[], result=null, selected=new Set(), active="", busy=false, demo=false, revision=0;
 let modeKnown=false;
+let statisticsRequest=null;
+const STATISTICS_PAGE_SIZE=100;
 let quote=null, rateWarning="", resultRateSource="";
 
 function status(text="") {
@@ -70,6 +74,7 @@ async function request(path,opts) {
 }
 function reset(message="") {
   revision++;
+  cancelStatistics();
   result=null;
   resultRateSource="";
   clearRate();rateWarning="";
@@ -115,8 +120,8 @@ function detail(s,b) {
   if (s.kind==="messages") info+=`<p>Типы сообщений — ${s.smi.length?s.smi.map(esc).join(", "):"все, кроме выделенных в другие услуги"}</p>`;
   if (s.group) info+=`<p>Подключение ${esc(s.group)}${s.gateway?" · "+esc(s.gateway):" · один платёж за группу"}</p>`;
   if (s.kind==="symbols") {
-    const sent=b.traffic.filter(r=>r.included&&r.service===s.code).reduce((n,r)=>n+r.paid,0);
-    info+=`<p>Отправлено сообщений МВЛ — ${num(sent)}</p>`;
+    const sent=b.symbol_sent[s.code];
+    info+=`<p>Отправлено сообщений МВЛ — ${quantity(sent)}</p>`;
   }
   if (s.minimum) info+=`<p>Минимальный платёж — ${num(s.minimum,2)} ${esc(s.currency)}</p>`;
   info+=`<p class="minor">Услуга ${esc(s.code)} · Тариф № ${esc(s.tariff_id)} · ${dt(s.first)} – ${dt(s.last)}</p>`;
@@ -126,9 +131,84 @@ function detail(s,b) {
 }
 const routeReason = reason => ({before_service_start:"До начала действия услуги",after_service_end:"После окончания действия услуги",unknown:"Причина не указана"}[reason] || "Вне срока действия");
 function audit(b) {
-  const rows=b.traffic.map(r=>`<tr><td>${dt(r.day)}</td><td>${esc(r.smi)}</td><td>${esc(r.gateway)}</td><td>${num(r.paid)}</td><td>${num(r.written)}</td><td>${num(r.symbols)}</td><td>${r.included?esc(r.service):`${esc(r.service)} · ${esc(routeReason(r.route_reason))}` }</td></tr>`).join("");
-  return `<details class="audit"><summary>Статистика по дням и типам сообщений (${b.traffic.length})</summary>`+
-    (rows?table(["Дата","SMI","Адрес МВЛ","Отправлено","Списано","Символы","Услуга"],rows):'<div class="empty">Трафика за период нет.</div>')+"</details>";
+  return `<details class="audit" id="statistics"><summary>Статистика по дням и типам сообщений (${num(b.traffic_count)})</summary>
+    <div id="statistics-page" aria-busy="false"></div>
+    <div class="statistics-controls" id="statistics-controls" hidden>
+      <button type="button" class="link" id="statistics-prev" disabled>Предыдущая</button>
+      <span id="statistics-count" role="status" aria-live="polite"></span>
+      <button type="button" class="link" id="statistics-next" disabled>Следующая</button>
+      <button type="button" class="link" id="statistics-retry" hidden>Повторить запрос</button>
+    </div></details>`;
+}
+function cancelStatistics() {
+  statisticsRequest?.abort();
+  statisticsRequest=null;
+}
+function statisticsRows(rows) {
+  return table(["Дата","SMI","Адрес МВЛ","Отправлено","Списано","Символы","Услуга"],rows.map(r=>
+    `<tr><td>${esc(dt(r.day))}</td><td>${esc(r.smi)}</td><td>${esc(r.gateway)}</td><td>${quantity(r.paid)}</td><td>${quantity(r.written)}</td><td>${quantity(r.symbols)}</td><td>${r.included?esc(r.service):`${esc(r.service)} · ${esc(routeReason(r.route_reason))}`}</td></tr>`).join(""));
+}
+function validStatisticsRow(row) {
+  return row && validQuoteDate(row.day) && typeof row.smi==="string" && (row.gateway===null || typeof row.gateway==="string")
+    && typeof row.service==="string" && typeof row.included==="boolean" && typeof row.route_reason==="string"
+    && Number.isSafeInteger(row.source_groups) && row.source_groups>0 && [row.paid,row.written,row.symbols].every(validInteger);
+}
+function validStatisticsSummary(bill) {
+  return Number.isSafeInteger(bill.traffic_count) && bill.traffic_count>=0 && bill.symbol_sent && typeof bill.symbol_sent==="object"
+    && !Array.isArray(bill.symbol_sent) && bill.services.filter(s=>s.kind==="symbols").every(s=>
+      Object.hasOwn(bill.symbol_sent,s.code) && validInteger(bill.symbol_sent[s.code]));
+}
+function bindStatistics(bill) {
+  const panel=$("statistics"), content=$("statistics-page"), controls=$("statistics-controls");
+  const prev=$("statistics-prev"), next=$("statistics-next"), retry=$("statistics-retry"), count=$("statistics-count");
+  const token=result.snapshot, client=bill.client.code, rev=revision;
+  let page=1;
+  const current=controller=>statisticsRequest===controller && revision===rev && active===client && result?.snapshot===token && panel.open && panel.isConnected;
+  async function load(target) {
+    if (!panel.open || !panel.isConnected || revision!==rev || active!==client) return;
+    cancelStatistics();
+    const controller=new AbortController();
+    statisticsRequest=controller;
+    page=target;
+    content.innerHTML="";
+    content.setAttribute("aria-busy","true");
+    controls.hidden=false;
+    count.textContent="Загружаем статистику…";
+    prev.disabled=next.disabled=true;
+    retry.hidden=true;
+    try {
+      const data=await request("/api/statistics",{method:"POST",headers:{"Content-Type":"application/json"},signal:controller.signal,
+        body:JSON.stringify({snapshot:token,client,page:target,page_size:STATISTICS_PAGE_SIZE})});
+      if (!current(controller)) return;
+      if (data.client!==client || data.page!==target || data.page_size!==STATISTICS_PAGE_SIZE || data.total!==bill.traffic_count ||
+          !Array.isArray(data.rows) || !data.rows.every(validStatisticsRow) || data.rows.length!==Math.min(STATISTICS_PAGE_SIZE,Math.max(0,data.total-(target-1)*STATISTICS_PAGE_SIZE)))
+        throw Error("Сервер вернул несогласованную страницу статистики.");
+      content.innerHTML=data.rows.length ? statisticsRows(data.rows) : '<div class="empty">Трафика за период нет.</div>';
+      count.textContent=data.total ? `${num((target-1)*STATISTICS_PAGE_SIZE+1)}–${num((target-1)*STATISTICS_PAGE_SIZE+data.rows.length)} из ${num(data.total)}` : "0 из 0";
+      prev.disabled=target===1;
+      next.disabled=target*STATISTICS_PAGE_SIZE>=data.total;
+    } catch (error) {
+      if (!current(controller)) return;
+      count.textContent=`Не удалось загрузить статистику: ${error.message} Если расчёт истёк, нажмите «Рассчитать» повторно.`;
+      retry.hidden=false;
+    } finally {
+      if (current(controller)) {
+        content.setAttribute("aria-busy","false");
+        statisticsRequest=null;
+      }
+    }
+  }
+  prev.onclick=()=>{if (!prev.disabled) return load(page-1);};
+  next.onclick=()=>{if (!next.disabled) return load(page+1);};
+  retry.onclick=()=>{if (!retry.hidden) return load(page);};
+  panel.ontoggle=()=> {
+    if (!panel.isConnected || revision!==rev || active!==client) return;
+    if (panel.open) return load(1);
+    cancelStatistics();
+    content.innerHTML="";
+    content.setAttribute("aria-busy","false");
+    controls.hidden=true;
+  };
 }
 async function download(format,btn) {
   const rev=revision, saved=btn.textContent;
@@ -246,6 +326,7 @@ function bindResultControls(bill, bills) {
 }
 
 function draw() {
+  cancelStatistics();
   const {bills,request:q}=result;
   const b=bills.find(x=>x.client.code===active) || bills[0];
   active=b.client.code;
@@ -267,6 +348,7 @@ function draw() {
     ${payerDiagnostics(result.payer_diagnostics)}
     <p class="foot">Нажмите на услугу, чтобы проверить весь расчёт по её тарифу. Результат не записывается в БД.</p>`;
   bindResultControls(b, bills);
+  bindStatistics(b);
 }
 
 async function submit(e) {
@@ -293,6 +375,7 @@ async function submit(e) {
         || !Array.isArray(data.bills) || !sameClients(data.bills.map(bill=>bill?.client?.code)))
       throw Error("Параметры ответа расчёта не совпадают с запросом. Выполните расчёт повторно.");
     acceptRate(data,end);
+    if (!data.bills.every(validStatisticsSummary)) throw Error("Сервер не подтвердил объёмы статистики. Выполните расчёт повторно.");
     showRate();
     result=data;
     draw();

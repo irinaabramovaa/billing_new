@@ -27,3 +27,5 @@ SELECT payer_label, grouping(payer_label) AS grand_total,
        count(*) FILTER (WHERE symbols IS NULL) AS null_symbols
 FROM classified
 GROUP BY GROUPING SETS ((payer_label), ())
+-- Repository rejects an overflow; no truncated result is accepted.
+LIMIT %(row_limit)s
