@@ -113,17 +113,18 @@ class ServerUsd(TestCase):
         result = resp.json()
         self.assert_info(result,last,'92.123456',published)
         # Independent arithmetic: only VVL 100 packages x 100 RUB during first
-        # week; C3 transports 2 MCM x 120, 1 MCM x 150, fixed 50+15+20 USD.
-        expected = {'VVL':'10000','BSM':'0','BTM':'0','ACCESS':'4606.17',
-                    'ADDR1':'1381.85','MVL1':'22109.63','ADDR2':'1842.47','MVL2':'13818.52'}
+        # week; C3 transports 2 MCM x 120, 1 MCM x 150. Fixed 50+15+20 USD
+        # are monthly charges, here separately rounded after conversion and 7/30 proration.
+        expected = {'VVL':'10000','BSM':'0','BTM':'0','ACCESS':'1074.77',
+                    'ADDR1':'322.43','MVL1':'22109.63','ADDR2':'429.91','MVL2':'13818.52'}
         bill = result['bills'][0]
         self.assertTrue(bill['act_available'])
         self.assertEqual({s['code']:D(s['amount']) for s in bill['services']},
                          {code:D(value) for code,value in expected.items()})
         for service in bill['services']:
             self.assertEqual(D(service['rate']),D('92.123456') if service['currency']=='USD' else D(1))
-        self.assertEqual(D(result['net']),D('53758.64'))
-        self.assertEqual(D(result['total']),D('64510.37'))
+        self.assertEqual(D(result['net']),D('47755.26'))
+        self.assertEqual(D(result['total']),D('57306.31'))
 
     def test_all_selected_usd_services_one_quote_and_demo_control_totals(self):
         # One official fetch for the entire calculation even with five USD
@@ -269,8 +270,8 @@ class ServerUsd(TestCase):
             self.assertEqual(provider.call_count,2)
             for call in provider.call_args_list:
                 self.assertIn('date_req=07/06/2026',str(call.args[0]))
-            for response, rate, net, total in ((first,'92.123456','53758.64','64510.37'),
-                                                (second,'99','57025','68430')):
+            for response, rate, net, total in ((first,'92.123456','47755.26','57306.31'),
+                                                (second,'99','50573.50','60688.20')):
                 data = response.json()
                 token = data['snapshot']
                 self.assertEqual(data['usd_rate_info'],dict(source='cbr',rate=rate,

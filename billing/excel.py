@@ -10,6 +10,7 @@ from .excel_pivot import refresh_pivot
 from .excel_writer import save_workbook
 from .operations import checkpoint
 from .pricing import BillingError, ZERO
+from .proration import fixed_days
 from .report_data import statistics, STAT_HEADERS, mvl_messages
 from .repository import ROOT
 
@@ -158,7 +159,11 @@ def excel(bill, params):
         fx = "*'справочное'!$B$1" if s["currency"] == "USD" else ""
         if kind != "symbols":
             price = rate_cells.get(kind, format(s["parts"][0]["price"], "f"))
-            return f"ROUND({price}{fx},2)"
+            days, month_days = fixed_days(s["first"], s["last"], params["start"], params["end"])
+            # Ставка в справочнике остаётся месячной. Сначала пропорция
+            # по сроку именно этой услуги, затем округление до копеек.
+            fraction = "" if days == month_days else f"*{days}/{month_days}"
+            return f"ROUND({price}{fx}{fraction},2)"
         units = "G7" if len(addresses) == 1 else packets[s["code"]]
         tiers = []
         for zone in s["zones"]:
