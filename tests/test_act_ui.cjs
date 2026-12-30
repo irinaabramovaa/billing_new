@@ -132,6 +132,8 @@ async function autoRates(ctx,mode){
   deliverCalc();await stale;waitCalc=false;noRate();
   await calculate();checkRate('104.500000','2026-06-29','2026-06-26');
   assert.equal(calcRequests.at(-1).start,'2026-06-02');
+  assert.match(get('status').textContent,/Фиксированные платежи.*пропорционально дням действия услуг/);
+  assert.match(get('status').textContent,/тарифные минимумы.*полностью/);
   // A provider outage gives no old/demo fallback, and retry obtains rate anew.
   failCalc=true;await calculate();failCalc=false;
   noRate();assert.match(get('status').textContent,/Не удалось получить официальный курс/);

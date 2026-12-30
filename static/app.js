@@ -298,7 +298,7 @@ async function submit(e) {
     draw();
     const last=new Date(Date.UTC(+end.slice(0,4),+end.slice(5,7),0)).getUTCDate();
     if (!start.endsWith("-01")||Number(end.slice(8))!==last)
-      status("Выбрана часть месяца. Фиксированные платежи и минимумы начислены полностью.");
+      status("Выбрана часть месяца. Фиксированные платежи начислены пропорционально дням действия услуг; тарифные минимумы — полностью.");
   } catch(err) {
     if (rev===revision) {
       result=null;resultRateSource="";clearRate();

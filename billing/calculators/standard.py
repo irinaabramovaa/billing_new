@@ -1,14 +1,32 @@
 """Договорная плата за период и последовательное применение тарифных ступеней."""
+from decimal import localcontext
+
 from ..pricing import BillingError, ZERO, check_rate, check_zones, money
+from ..proration import fixed_days
 from .base import Calculator, Context, Parameters, Result
 
 
-def fixed_price(service, volume, rate):
+def fixed_price(service, volume, rate, *, days=None):
     check_rate(rate)
     amount = service["amount"]
     if not amount.is_finite() or amount < 0 or volume is not None:
         raise BillingError("Проверьте фиксированный тариф и тип услуги.")
-    net = money(amount * rate)
+    if days is None:
+        # Совместимость с прямым pricing.price без календарных границ.
+        net = money(amount * rate)
+    else:
+        active_days, month_days = days
+        if (type(active_days) is not int or type(month_days) is not int or
+                not 28 <= month_days <= 31 or not 0 <= active_days <= month_days):
+            raise BillingError("Некорректное число дней для пропорциональной платы.")
+        # Произведение исходных Decimal считаем с запасом точности; деление
+        # на 28–31 может быть периодическим, но не округляем долю до копеек
+        # и не округляем отдельно месячную сумму в рублях. Единственное
+        # денежное округление — ROUND_HALF_UP в money()
+        # после умножения на дни и деления на длительность месяца.
+        with localcontext() as ctx:
+            ctx.prec = max(ctx.prec, 50, len(amount.as_tuple().digits) + len(rate.as_tuple().digits) + 16)
+            net = money(amount * rate * active_days / month_days)
     return 1, [dict(label="Фиксированная плата", qty=1, price=amount, amount=net)], net
 
 
@@ -41,9 +59,12 @@ def tiered_price(service, volume, rate):
 
 
 def fixed(ctx: Context, params: Parameters) -> Result:
-    units, parts, amount = fixed_price(ctx.service, ctx.volume, ctx.rate)
+    days = fixed_days(ctx.service["first"], ctx.service["last"], ctx.start, ctx.end)
+    units, parts, amount = fixed_price(ctx.service, ctx.volume, ctx.rate, days=days)
     return Result(units=units, parts=parts, amount=amount,
-                  explanation="Один платёж за расчётный период, независимо от объёма трафика.")
+                  explanation=f"Фиксированная месячная плата × курс × долю дней. "
+                              f"Дни действия: {days[0]}/{days[1]} (включительно), "
+                              "независимо от объёма трафика.")
 
 
 def tiered(ctx: Context, params: Parameters) -> Result:
@@ -55,7 +76,7 @@ def tiered(ctx: Context, params: Parameters) -> Result:
     return Result(units=units, parts=parts, amount=amount, explanation=explanation)
 
 
-FIXED = Calculator("fixed", "Фиксированная плата", "1.0",
+FIXED = Calculator("fixed", "Фиксированная плата", "1.1",
                    frozenset({"fixed", "address", "connection"}), fixed)
 TIERED = Calculator("tiered", "По тарифным ступеням", "1.0",
                     frozenset({"messages", "symbols"}), tiered)

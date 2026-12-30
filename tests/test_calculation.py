@@ -105,12 +105,12 @@ class PostgreSQL(TestCase):
             "D4": (13530, 2706, 16236),
         })
 
-    def test_partial_june_rounds_packages_and_keeps_fixed_fee(self):
+    def test_partial_june_rounds_packages_and_prorates_fixed_fee(self):
         req = request("A1", "D4", start="2026-06-07", end="2026-06-17")
         result = run(self.dsn, self.p, req, demo=True)
-        self.assert_totals(result, (5910, 1182, 7092), {
+        self.assert_totals(result, (D("5403.33"), D("1080.67"), D("6484.00")), {
             "A1": (3100, 620, 3720),
-            "D4": (2810, 562, 3372),
+            "D4": (D("2303.33"), D("460.67"), D("2764.00")),
         })
         # Единственный день с трафиком за этот интервал — 15 июня, 30 500 BSM.
         services = {(b["client"]["code"], s["code"]): (s["volume"], s["units"], s["amount"])
@@ -119,7 +119,7 @@ class PostgreSQL(TestCase):
             ("A1", "ALL"): (30500, 31, 3100),
             ("D4", "VVL"): (0, 0, 0),
             ("D4", "BAG"): (30500, 31, 2010),
-            ("D4", "MONTH"): (None, 1, 800),
+            ("D4", "MONTH"): (None, 1, D("293.33")),
         })
 
     def test_august_preserves_fixed_services_and_minimum(self):
