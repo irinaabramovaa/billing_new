@@ -231,7 +231,7 @@ class Snapshots:
         checkpoint()
         freezer = _Freezer(min(self.max_bytes, self.max_snapshot_bytes))
         try:
-            frozen = freezer.freeze(result)
+            frozen = freezer.freeze(_with_daily_traffic(result))
         except RecursionError:
             raise BillingError(_UNSUPPORTED) from None
         if not isinstance(frozen, Mapping):
@@ -334,12 +334,60 @@ def _daily_traffic(traffic):
     return list(daily.values())
 
 
-def preview(result, token):
-    """Для экрана оставляем дневные итоги. Подробные адреса нужны только в Excel."""
+def _daily_views(bill):
+    daily = _daily_traffic(bill["traffic"])
+    symbol_sent = {service["code"]: 0 for service in bill.get("services", ())
+                   if service.get("kind") == "symbols"}
+    for i, row in enumerate(daily):
+        if i % 1024 == 0:
+            checkpoint()
+        if row["included"] and row["service"] in symbol_sent:
+            symbol_sent[row["service"]] += row["paid"]
+    return daily, symbol_sent
+
+
+def _with_daily_traffic(result):
+    """Материализуем дневные группы до freeze; учитываем их в том же бюджете."""
+    if not isinstance(result, Mapping) or "bills" not in result:
+        return result
     bills = []
     for bill in result["bills"]:
-        daily = _daily_traffic(bill["traffic"])
-        excluded = sum(row["source_groups"] for row in daily if not row["included"])
-        public = {key: value for key, value in bill.items() if key != "extra"}
-        bills.append(dict(public, traffic=daily, excluded=excluded))
-    return dict(result, bills=bills, snapshot=token)
+        if "traffic" in bill:
+            daily, symbol_sent = _daily_views(bill)
+            bill = dict(bill, daily_traffic=daily, symbol_sent=symbol_sent)
+        bills.append(bill)
+    return dict(result, bills=bills)
+
+
+_PUBLIC_BILL = ("client", "contract", "act_format", "lines", "services", "excluded",
+                "routing_reconciliation", "net", "vat", "total", "act_available", "act_error")
+_PUBLIC_RESULT = ("run_id", "request", "payer_diagnostics", "net", "vat", "total", "usd_rate_info")
+
+
+def preview(result, token):
+    """На экране только сводка; дневные группы получаются отдельными страницами."""
+    bills = []
+    for bill in result["bills"]:
+        if "daily_traffic" in bill:
+            daily, symbol_sent = bill["daily_traffic"], bill["symbol_sent"]
+        else:
+            # Поддержка прямого вызова для результатов движка, не снимков API.
+            daily, symbol_sent = _daily_views(bill)
+        public = {key: bill[key] for key in _PUBLIC_BILL if key in bill}
+        if "excluded" not in public:
+            public["excluded"] = sum(row["source_groups"] for row in daily if not row["included"])
+        bills.append(dict(public, traffic_count=len(daily),
+                          symbol_sent={code: str(value) for code, value in symbol_sent.items()}))
+    return dict({key: result[key] for key in _PUBLIC_RESULT if key in result}, bills=bills, snapshot=token)
+
+
+def statistics_page(bill, page, page_size):
+    """Срез заранее построенных групп без сканирования полного результата."""
+    rows = bill["daily_traffic"]
+    total = len(rows)
+    if page > max(1, (total + page_size - 1) // page_size):
+        raise BillingError("Страница статистики за пределами расчёта.")
+    offset = (page - 1) * page_size
+    return dict(client=bill["client"]["code"], page=page, page_size=page_size,
+                total=total, rows=[dict(row, **{key: str(row[key]) for key in ("paid", "written", "symbols")})
+                                   for row in rows[offset:offset+page_size]])

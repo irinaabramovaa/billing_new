@@ -128,7 +128,22 @@ def main():
             assert D(bill['total']) == amount*D('1.2')
             snap = normal.get(tok)
             assert len(snap['bills'][0]['traffic']) == 3+N
-            assert sum(r['source_groups'] for r in bill['traffic']) == 3+N
+            # Stage 07 keeps daily rows out of the calculate response. The
+            # legacy path also permits comparison on older checkouts.
+            daily = bill.get('traffic')
+            if daily is None:
+                daily = []
+                total = bill['traffic_count']
+                for page in range(1, max(1, (total + 199) // 200) + 1):
+                    resp = client.post('/api/statistics', json=dict(snapshot=tok,client='A1',page=page,page_size=200))
+                    assert resp.status_code == 200, ('statistics', resp.status_code)
+                    part = resp.json()
+                    assert part['total'] == total and part['page'] == page
+                    daily.extend(part['rows'])
+                assert len(daily) == total
+            assert sum(r['source_groups'] for r in daily) == 3+N
+            assert sum(int(r['paid']) for r in daily) == expected_paid
+            assert sum(int(r['written']) for r in daily) == expected
             assert sum(row['written'] for row in snap['bills'][0]['traffic']) == expected
             assert sum(row['paid'] for row in snap['bills'][0]['traffic']) == expected_paid
             size = normal.used_bytes
@@ -136,7 +151,7 @@ def main():
             validate_book(out,'A1',3+N,expected_paid,expected)
             clean(storage,td)
             assert storage.peak_bytes == len(out.content)
-            print(json.dumps(dict(case='normal',groups=3+N,daily_groups=len(bill['traffic']),paid=expected_paid,written=expected,
+            print(json.dumps(dict(case='normal',groups=3+N,daily_groups=len(daily),paid=expected_paid,written=expected,
                 net=str(amount),gross=str(amount*D('1.2')),public_bytes=len(calc.content),snapshot_estimated_bytes=size,
                 snapshot_budget_bytes=normal.max_snapshot_bytes,document_bytes=len(out.content),
                 storage_peak_bytes=storage.peak_bytes,storage_peak_files=storage.peak_files,

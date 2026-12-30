@@ -177,7 +177,19 @@ class Reports(TestCase):
         cache=Snapshots(limit=1)
         token=cache.put(self.result)
         self.assertIsNot(cache.get(token),self.result)
-        self.assertEqual(jsonable_encoder(cache.get(token)), jsonable_encoder(self.result))
+        encoded=jsonable_encoder(cache.get(token))
+        # The snapshot now also stores a derived daily index. Prove that all
+        # original fields remain identical, and independently reconcile the index.
+        for bill in encoded["bills"]:
+            daily=bill.pop("daily_traffic")
+            symbol_sent=bill.pop("symbol_sent")
+            self.assertEqual(sum(r["source_groups"] for r in daily),len(bill["traffic"]))
+            for metric in ("paid","written","symbols"):
+                self.assertEqual(sum(r[metric] for r in daily),sum(r[metric] for r in bill["traffic"]))
+            expected={s["code"]:sum(r["paid"] for r in bill["traffic"] if r["included"] and r["service"]==s["code"])
+                      for s in bill["services"] if s["kind"]=="symbols"}
+            self.assertEqual(symbol_sent,expected)
+        self.assertEqual(encoded,jsonable_encoder(self.result))
         cache.put(self.result)
         with self.assertRaises(BillingError):
             cache.get(token)

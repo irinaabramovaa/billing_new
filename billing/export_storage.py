@@ -94,6 +94,7 @@ class ExportFile:
         self._storage, self._stream = storage, stream
         self.size = 0
         self._closed = False
+        self._reading = self._closing = self._close_requested = False
         self._close_lock = Lock()
 
     def write(self, data):
@@ -120,6 +121,36 @@ class ExportFile:
     def read(self, size):
         return self._stream.read(size)
 
+    async def read_chunk(self, size):
+        """Одна операция чтения на файл; квота ограничивает также число worker."""
+        with self._close_lock:
+            if self._closed or self._close_requested or self._reading:
+                raise OSError("Выгрузка недоступна для чтения.")
+            self._reading = True
+        try:
+            work = asyncio.get_running_loop().run_in_executor(None, self._read_worker, size)
+        except BaseException:
+            self._finish_read()
+            raise
+        # Отмена await не отменяет поставленную в очередь работу: её finally
+        # освобождает владение даже после завершения HTTP-запроса.
+        work.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+        return await asyncio.shield(work)
+
+    def _read_worker(self, size):
+        try:
+            return self.read(size)
+        finally:
+            self._finish_read()
+
+    def _finish_read(self):
+        with self._close_lock:
+            self._reading = False
+            if not self._close_requested:
+                return
+            self._closing = True
+        self._close_stream()
+
     def finish(self):
         checkpoint()
         self.flush()
@@ -128,14 +159,25 @@ class ExportFile:
 
     def close(self):
         with self._close_lock:
-            if self._closed:
+            if self._closed or self._closing:
                 return True
-            try:
-                self._stream.close()
-            except Exception:
-                # Например flush на заполненном диске: close может сообщить
-                # ошибку даже после закрытия дескриптора.
-                pass
+            self._close_requested = True
+            if self._reading:
+                # Worker закроет файл после фактического завершения чтения.
+                # Не ждём блокирующий I/O и не освобождаем квоту раньше времени.
+                return True
+            self._closing = True
+        return self._close_stream()
+
+    def _close_stream(self):
+        try:
+            self._stream.close()
+        except Exception:
+            # Например flush на заполненном диске: close может сообщить
+            # ошибку даже после закрытия дескриптора.
+            pass
+        with self._close_lock:
+            self._closing = False
             if self._stream.closed:
                 self._closed = True
                 self._storage._release(self.size, self)
@@ -158,13 +200,16 @@ class ExportResponse(StreamingResponse):
         })
 
     async def _chunks(self):
-        while True:
+        remaining = self.artifact.size
+        while remaining:
             self.operation.check()
-            chunk = self.artifact.read(CHUNK_SIZE)
-            if not chunk:
-                return
+            size = min(CHUNK_SIZE, remaining)
+            chunk = await self.artifact.read_chunk(size)
+            self.operation.check()
+            if not chunk or len(chunk) > size:
+                raise OSError("Неполная временная выгрузка.")
+            remaining -= len(chunk)
             yield chunk
-            await asyncio.sleep(0)
 
     async def stream_response(self, send):
         self.operation.check()
@@ -172,6 +217,7 @@ class ExportResponse(StreamingResponse):
         self.started = True
 
         async def send_checked(message):
+            self.operation.check()
             try:
                 await send(message)
             except OSError:
@@ -209,6 +255,10 @@ class ExportResponse(StreamingResponse):
                 # короткий файл. Content-Length также позволяет обнаружить обрыв.
                 raise DownloadInterrupted from None
             raise
+        except asyncio.CancelledError:
+            self.operation.reason = "cancelled"
+            self.operation.cancelled.set()
+            raise
         except ClientDisconnect:
             self.operation.reason = "disconnect"
             self.operation.cancelled.set()
@@ -225,8 +275,8 @@ class ExportResponse(StreamingResponse):
             tasks = [task for task in (work, watch) if task is not None]
             for task in tasks:
                 task.cancel()
-            # Читаем синхронно ограниченными кусками, поэтому ни один другой
-            # поток не читает этот файл после закрытия.
+            # При активном I/O закрытие передаётся worker; HTTP-задача не
+            # должна ждать диск, но файловый бюджет сохраняется до close.
             self.close()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)

@@ -17,19 +17,21 @@ const catalog=[
   {code:'RAW',name:'Не размечен',configured:true},
 ];
 const bills=catalog.map(({code,name})=>({client:{code,name},net:'10',vat:'2',total:'12',
-  lines:[],traffic:[],services:[],excluded:0,act_format:code==='XLS'?'xlsx':'docx',
+  lines:[],traffic_count:0,symbol_sent:{},services:[],excluded:0,act_format:code==='XLS'?'xlsx':'docx',
   act_available:['DOC','XLS'].includes(code),act_error:code==='MISS'?'нет собственного шаблона':code==='RAW'?'нет полей шаблона':''}));
 const excludedBill=bills.find(b=>b.client.code==='MISS');
 const method={id:'test',title:'Тест <1>',version:'2.0',explanation:'По дням <данные>'};
-bills[0].services=[{code:'S',calculation:method,first:'2026-06-01',last:'2026-06-30',parts:[]}];
+bills[0].services=[{code:'S',kind:'symbols',calculation:method,first:'2026-06-01',last:'2026-06-30',parts:[]}];
 bills[0].lines=[{code:'S',title:'Пример',amount:10,qty:1,unit:'день'}];
 excludedBill.excluded=2;
-excludedBill.traffic=[{day:'2026-06-01',smi:'BSM',service:'BSM',included:false,route_reason:'before_service_start',paid:7,written:6,symbols:0}];
+excludedBill.traffic_count=1;
+bills[0].traffic_count=205;
+bills[0].symbol_sent={S:"9007199254740993"};
 excludedBill.routing_reconciliation={excluded_reasons:{before_service_start:{groups:2,paid:7,written:6,symbols:0},after_service_end:{groups:0,paid:0,written:0,symbols:0}}};
 const exportCalls=[], downloads=[], elements=new Map();
 function element(){
   return {value:'',textContent:'',disabled:false,hidden:false,children:[],isConnected:true,
-          append(child){this.children.push(child)},replaceChildren(){this.children=[]},setAttribute(){},focus(){},
+          append(child){this.children.push(child)},replaceChildren(){this.children=[]},setAttribute(k,v){this.attributes ||= {};this.attributes[k]=v},focus(){},
           querySelector(){return this.checkbox ||= element()},remove(){},click(){if(this.download)downloads.push(this.download)}};
 }
 const $=id=>{assert.match(html,new RegExp(`id="${id}"|$^`));return get(id)};
@@ -40,6 +42,10 @@ assert.match(html,/<input[^>]*id="rate"[^>]*readonly/i);
 const output=get('output');let parsed=[];
 Object.defineProperty(output,'innerHTML',{get(){return this.markup || ''},set(markup){
   this.markup=markup;parsed.forEach(b=>b.isConnected=false);
+  for(const [id,el] of elements)if(id.startsWith('statistics')){el.isConnected=false;elements.delete(id)}
+  for(const [,attrs,id] of markup.matchAll(/<([^<>]*?)id="(statistics[^"]*)"[^>]*>/g)){
+    const el=get(id);el.open=false;
+  }
   parsed=[...markup.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)].map(([,attrs,text])=>{
     const b=element();b.textContent=text;b.disabled=/\bdisabled(?:\s|$)/.test(attrs);
     b.dataset={export:attrs.match(/data-export="([^"]+)"/)?.[1],index:attrs.match(/data-index="([^"]+)"/)?.[1]};
@@ -53,7 +59,16 @@ const document={getElementById:get,createElement:element,body:element(),querySel
 }};
 const response=(data,filename,ok=true)=>({ok,headers:{get(key){return key==='content-type'?'application/json':key==='Content-Disposition'&&filename?`attachment; filename="${filename}"`:null}},async json(){return data},async blob(){return 'fixture'}});
 const requests=[];
-const calcRequests=[];
+const calcRequests=[],statRequests=[];
+let holdStats=false,failStats=false;
+function statisticsResult(q){
+  const total=bills.find(b=>b.client.code===q.client).traffic_count;
+  const rows=Array.from({length:Math.min(q.page_size,Math.max(0,total-(q.page-1)*q.page_size))},(_,i)=>({
+    day:'2026-06-01',smi:`ROW-${(q.page-1)*q.page_size+i+1}-<tag>`,gateway:null,source_groups:1,paid:"9007199254740993",written:"6",symbols:"0",
+    service:'BSM',included:q.client!=='MISS',route_reason:'before_service_start'
+  }));
+  return response({client:q.client,page:q.page,page_size:q.page_size,total,rows});
+}
 let delayedCatalog=null, liveCatalog=false, mutateCalc=null, waitCalc=false, deliverCalc=null, failCalc=false;
 function calculationResult(q,chosen){
   // Selected DOC has USD; every other fake payer has RUB-only services.
@@ -88,6 +103,12 @@ async function fetch(uri,opts){
     if(waitCalc)return new Promise(resolve=>{deliverCalc=()=>resolve(answer)});
     return answer;
   }
+  if(uri==='/api/statistics'){
+    const q=JSON.parse(opts.body);const rec={q,signal:opts.signal};statRequests.push(rec);
+    assert.equal(opts.method,'POST');assert.equal(q.snapshot,'auto-test');
+    if(holdStats)return new Promise(resolve=>{rec.deliver=()=>resolve(statisticsResult(q))});
+    return failStats?response({error:'Расчёт истёк.'},null,false):statisticsResult(q);
+  }
   if(uri==='/api/export'){
     const q=JSON.parse(opts.body);exportCalls.push(q);
     const ext=q.format==='act'?bills.find(b=>b.client.code===q.client).act_format:q.format;
@@ -96,7 +117,7 @@ async function fetch(uri,opts){
   throw Error(`Неожиданный запрос ${uri}`);
 }
 const location={pathname:'/flights'};
-const context=vm.createContext({document,fetch,location,window:{addEventListener(){}},URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){},console});
+const context=vm.createContext({AbortController,document,fetch,location,window:{addEventListener(){}},URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){},console});
 const act=()=>parsed.find(b=>b.dataset.export==='act'),detail=()=>parsed.find(b=>b.dataset.export==='xlsx'),zip=()=>parsed.find(b=>b.dataset.export==='zip');
 function tab(code){const b=parsed.find(b=>b.dataset.index!==undefined&&b.textContent===code);assert.ok(b);b.onclick()}
 async function download(button,ext){assert.equal(button.disabled,false);await button.onclick();assert.equal(downloads.at(-1),`demo.${ext}`)}
@@ -167,10 +188,45 @@ async function autoRates(ctx,mode){
   assert.equal(requests.filter(u=>u.startsWith('/api/rate')).length,0);
   console.log(`PASS: ${mode} — автоматический курс, readonly/null POST, гонки периода, отказ без 90, 12 некорректных ответов, RUB-only.`);
 }
+async function testStatistics(){
+  tab('DOC');const initial=statRequests.length;
+  assert.match(output.innerHTML,/Статистика по дням и типам сообщений \(205\)/);
+  assert.doesNotMatch(output.innerHTML,/ROW-/);
+  assert.equal(statRequests.length,initial);
+  const open=()=>{const p=get('statistics');p.open=true;return p.ontoggle()};
+  const close=()=>{const p=get('statistics');p.open=false;return p.ontoggle()};
+  const content=()=>get('statistics-page').innerHTML;
+  await open();assert.equal(statRequests.length,initial+1);
+  assert.deepEqual(statRequests.at(-1).q,{snapshot:'auto-test',client:'DOC',page:1,page_size:100});
+  assert.equal((content().match(/ROW-/g)||[]).length,100);assert.match(content(),/ROW-1-&lt;tag&gt;/);assert.match(content(),/9[\s\u00a0]007[\s\u00a0]199[\s\u00a0]254[\s\u00a0]740[\s\u00a0]993/);assert.doesNotMatch(content(),/ROW-101-/);
+  assert.equal(get('statistics-prev').disabled,true);assert.equal(get('statistics-count').textContent,'1–100 из 205');
+  await get('statistics-next').onclick();assert.equal((content().match(/ROW-/g)||[]).length,100);assert.match(content(),/ROW-101-/);assert.doesNotMatch(content(),/ROW-1-/);
+  await get('statistics-next').onclick();assert.equal((content().match(/ROW-/g)||[]).length,5);assert.equal(get('statistics-next').disabled,true);
+  await get('statistics-prev').onclick();assert.match(content(),/ROW-101-/);
+  close();assert.equal(content(),'');assert.equal(get('statistics-controls').hidden,true);
+  // Aborted old response cannot overwrite a freshly opened panel.
+  holdStats=true;const stale=open(), old=statRequests.at(-1);close();assert.equal(old.signal.aborted,true);
+  const fresh=open(), now=statRequests.at(-1);now.deliver();await fresh;old.deliver();await stale;
+  assert.match(content(),/ROW-1-/);
+  // Switch tab while loading. Old response not rendered into the other bill.
+  const pending=get('statistics-next').onclick(), switched=statRequests.at(-1);tab('MISS');assert.equal(switched.signal.aborted,true);
+  switched.deliver();await pending;assert.doesNotMatch(output.innerHTML,/ROW-/);
+  holdStats=false;await open();assert.match(content(),/До начала действия услуги/);
+  tab('XLS');await open();assert.match(content(),/Трафика за период нет/);assert.equal(get('statistics-next').disabled,true);
+  close();failStats=true;await open();assert.match(get('statistics-count').textContent,/Расчёт истёк/);assert.match(get('statistics-count').textContent,/Рассчитать/);
+  failStats=false;await get('statistics-retry').onclick();assert.match(content(),/Трафика за период нет/);
+  tab('DOC');holdStats=true;const pendingReset=open(), oldReset=statRequests.at(-1);await calculate();assert.equal(oldReset.signal.aborted,true);
+  oldReset.deliver();await pendingReset;holdStats=false;
+  assert.match(output.innerHTML,/DOC/);assert.doesNotMatch(output.innerHTML,/ROW-/);
+  assert.equal(get('statistics').open,false);
+  // Source total for symbols is independent of page data.
+  assert.match(vm.runInContext('detail({...result.bills.find(b=>b.client.code==="DOC").services[0],kind:"symbols"},result.bills.find(b=>b.client.code==="DOC"))',context),/9[\s\u00a0]007[\s\u00a0]199[\s\u00a0]254[\s\u00a0]740[\s\u00a0]993/);
+  console.log('PASS: отложенная статистика, 205 строк по 100, навигация, отмена/гонки, исключения, пустой ответ, повтор и пересчёт, итог МВЛ.');
+}
 async function initialDemoFailure(){
   liveCatalog=false;
   for(const id of ['start','end','rate','vat'])get(id).value='';
-  const fresh=vm.createContext({document,fetch,console,URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){}});
+  const fresh=vm.createContext({AbortController,document,fetch,console,URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){}});
   vm.runInContext(source,fresh);
   failCalc=true;
   const before=calcRequests.length;
@@ -186,7 +242,7 @@ async function initialDemoFailure(){
 async function lateCatalog(mode){
   liveCatalog=mode==='live';
   for(const id of ['start','end','rate','vat'])get(id).value='';
-  const fresh=vm.createContext({document,fetch,console,URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){}});
+  const fresh=vm.createContext({AbortController,document,fetch,console,URL:{createObjectURL(){return 'blob:demo'},revokeObjectURL(){}},setTimeout(){}});
   vm.runInContext(source,fresh);
   // Delayed catalog must not overwrite user-selected May by initial June.
   let deliverCatalog;
@@ -232,6 +288,7 @@ async function lateCatalog(mode){
   assert.match(output.innerHTML,/NULL в исходных счётчиках.*отправлено 1/);
   assert.match(output.innerHTML,/Другой трафик/);
   await download(act(),'docx');assert.equal(exportCalls.at(-1).client,'DOC');assert.equal(exportCalls.at(-1).format,'act');
+  await testStatistics();
   tab('MISS');assert.equal(act().disabled,true);assert.match(output.innerHTML,/нет собственного шаблона/);
   assert.match(output.innerHTML,/До начала действия услуги: 2 групп; отправлено 7, списано 6, символов 0/);
   assert.match(output.innerHTML,/Требуется сверка перед сохранением/);
